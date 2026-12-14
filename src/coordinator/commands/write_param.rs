@@ -1,6 +1,6 @@
 use crate::prelude::*;
 
-use lxp::inverter::WaitForReply;
+use lxp::session::Session;
 
 pub struct WriteParam {
     channels: Channels,
@@ -29,18 +29,8 @@ impl WriteParam {
             values: self.value.to_le_bytes().to_vec(),
         });
 
-        let mut receiver = self.channels.from_inverter.subscribe();
-
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        let packet = receiver.wait_for_reply(&packet).await?;
+        let mut session = Session::new(&self.channels, &self.inverter).await;
+        let packet = session.request(&packet).await?;
         // WriteParam packets seem to reply with 0 on success, very odd
         if packet.value() != 0 {
             bail!("failed to set register {}", self.register);

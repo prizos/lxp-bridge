@@ -1,8 +1,8 @@
 use crate::prelude::*;
 
 use lxp::{
-    inverter::WaitForReply,
     packet::{DeviceFunction, TranslatedData},
+    session::Session,
 };
 
 pub struct UpdateHold {
@@ -34,9 +34,8 @@ impl UpdateHold {
     }
 
     pub async fn run(&self) -> Result<Packet> {
-        let mut receiver = self.channels.from_inverter.subscribe();
-
-        // get register from inverter
+        let mut session = Session::new(&self.channels, &self.inverter).await;
+        // get register from inverter; never from cache as we're about to write it back
         let packet = Packet::TranslatedData(TranslatedData {
             datalog: self.inverter.datalog(),
             device_function: DeviceFunction::ReadHold,
@@ -45,16 +44,7 @@ impl UpdateHold {
             values: vec![1, 0],
         });
 
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        let packet = receiver.wait_for_reply(&packet).await?;
+        let packet = session.request(&packet).await?;
         let bit = u16::from(self.bit.clone());
         let value = if self.enable {
             packet.value() | (bit as u16)
@@ -72,16 +62,7 @@ impl UpdateHold {
             values,
         });
 
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        let packet = receiver.wait_for_reply(&packet).await?;
+        let packet = session.request(&packet).await?;
         if packet.value() != value {
             bail!(
                 "failed to update register {:?}, got back value {} (wanted {})",

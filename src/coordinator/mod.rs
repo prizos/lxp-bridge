@@ -1,7 +1,9 @@
 use crate::prelude::*;
 
+pub mod command_queue;
 pub mod commands;
 
+use command_queue::{CommandQueue, Popped};
 use lxp::packet::{DeviceFunction, TcpFunction};
 
 #[derive(Eq, PartialEq, Debug, Clone)]
@@ -9,6 +11,7 @@ pub enum ChannelData {
     Shutdown,
 }
 
+type CommandQueues = std::collections::HashMap<Serial, CommandQueue>;
 pub type InputsStore = std::collections::HashMap<Serial, lxp::packet::ReadInputs>;
 
 pub struct Coordinator {
@@ -22,7 +25,11 @@ impl Coordinator {
     }
 
     pub async fn start(&self) -> Result<()> {
-        futures::try_join!(self.inverter_receiver(), self.mqtt_receiver())?;
+        futures::try_join!(
+            self.inverter_receiver(),
+            self.connected_receiver(),
+            self.mqtt_receiver()
+        )?;
 
         Ok(())
     }
@@ -37,13 +44,61 @@ impl Coordinator {
     }
 
     async fn mqtt_receiver(&self) -> Result<()> {
+        // One queue per datalog, so that one being slow or offline doesn't delay the others
+        let mut queues = CommandQueues::new();
+        for inverter in self.config.enabled_inverters() {
+            queues.entry(inverter.datalog()).or_default();
+        }
+
+        let workers = queues
+            .iter()
+            .map(|(datalog, queue)| self.run_commands(*datalog, queue));
+
+        futures::join!(
+            self.queue_commands(&queues),
+            futures::future::join_all(workers)
+        )
+        .0
+    }
+
+    // Keep taking commands from MQTT even when the inverter is slow, so we know how old they are.
+    async fn queue_commands(&self, queues: &CommandQueues) -> Result<()> {
         let mut receiver = self.channels.from_mqtt.subscribe();
 
-        loop {
-            match receiver.recv().await? {
-                mqtt::ChannelData::Shutdown => break,
-                mqtt::ChannelData::Message(message) => {
-                    let _ = self.process_message(message).await;
+        let result = loop {
+            match Channels::recv(&mut receiver, "from_mqtt").await {
+                Ok(mqtt::ChannelData::Shutdown) => break Ok(()),
+                Ok(mqtt::ChannelData::Message(message)) => {
+                    if let Err(err) = self.queue_command(queues, message) {
+                        error!("{:?}", err);
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        };
+
+        queues.values().for_each(CommandQueue::close);
+
+        result
+    }
+
+    fn queue_command(&self, queues: &CommandQueues, message: mqtt::Message) -> Result<()> {
+        let mut datalogs: Vec<Serial> = Vec::new();
+        for inverter in self.config.inverters_for_message(&message)? {
+            if !datalogs.contains(&inverter.datalog()) {
+                datalogs.push(inverter.datalog());
+            }
+        }
+
+        if matches!(message.split_cmd_topic()?.1[..], ["reset_fault"]) {
+            self.reset_faults(&message, datalogs);
+            return Ok(());
+        }
+
+        for datalog in datalogs {
+            if let Some(queue) = queues.get(&datalog) {
+                if let Err(message) = queue.push(message.clone()) {
+                    self.fail_message(&message, datalog, "too many commands waiting");
                 }
             }
         }
@@ -51,31 +106,85 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn process_message(&self, message: mqtt::Message) -> Result<()> {
-        for inverter in self.config.inverters_for_message(&message)? {
-            match message.to_command(inverter) {
-                Ok(command) => {
-                    debug!("parsed command {:?}", command);
-
-                    let topic_reply = command.to_result_topic();
-                    let result = self.process_command(command).await;
-
-                    let reply = mqtt::ChannelData::Message(mqtt::Message {
-                        topic: topic_reply,
-                        retain: false,
-                        payload: if result.is_ok() { "OK" } else { "FAIL" }.to_string(),
-                    });
-                    if self.channels.to_mqtt.send(reply).is_err() {
-                        bail!("send(to_mqtt) failed - channel closed?");
-                    }
-                }
-                Err(err) => {
-                    error!("{:?}", err);
-                }
-            }
+    // Not queued like other commands, as those have to wait for the inverter.
+    fn reset_faults(&self, message: &mqtt::Message, datalogs: Vec<Serial>) {
+        // we'd get a retained message every time we connect to MQTT, without a human being involved
+        if message.retain {
+            warn!("ignoring retained message: {:?}", message);
+            return;
         }
 
-        Ok(())
+        for datalog in datalogs {
+            // an error only means that nothing is connected or in a fault state
+            let _ = self
+                .channels
+                .to_inverter
+                .send(lxp::inverter::ChannelData::ResetFault(datalog));
+        }
+    }
+
+    async fn run_commands(&self, datalog: Serial, queue: &CommandQueue) {
+        while let Some(popped) = queue.pop().await {
+            match popped {
+                Popped::Ready(message) => self.process_message(message, datalog).await,
+                Popped::Expired(message) => self.fail_message(&message, datalog, "waited too long"),
+            }
+        }
+    }
+
+    // Parse a message into a command for each inverter on this datalog; normally only one.
+    fn commands_for(&self, message: &mqtt::Message, datalog: Serial) -> Vec<Command> {
+        self.config
+            .inverters_for_message(message)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|inverter| inverter.datalog() == datalog)
+            .filter_map(|inverter| {
+                message
+                    .to_command(inverter)
+                    .map_err(|err| error!("{:?}", err))
+                    .ok()
+            })
+            .collect()
+    }
+
+    // Report failure for a command without trying to do it.
+    fn fail_message(&self, message: &mqtt::Message, datalog: Serial, reason: &str) {
+        warn!(
+            "inverter {}: not running command, {}: {:?}",
+            datalog, reason, message
+        );
+
+        for command in self.commands_for(message, datalog) {
+            self.send_result(command.to_result_topic(), false);
+        }
+    }
+
+    async fn process_message(&self, message: mqtt::Message, datalog: Serial) {
+        for command in self.commands_for(&message, datalog) {
+            debug!("parsed command {:?}", command);
+
+            let topic = command.to_result_topic();
+            let result = self.process_command(command).await;
+
+            if let Err(err) = &result {
+                error!("{} failed: {}", topic, err);
+            }
+
+            self.send_result(topic, result.is_ok());
+        }
+    }
+
+    fn send_result(&self, topic: String, ok: bool) {
+        let reply = mqtt::ChannelData::Message(mqtt::Message {
+            topic,
+            retain: false,
+            payload: if ok { "OK" } else { "FAIL" }.to_string(),
+        });
+
+        if self.channels.to_mqtt.send(reply).is_err() {
+            error!("send(to_mqtt) failed - channel closed?");
+        }
     }
 
     async fn process_command(&self, command: Command) -> Result<()> {
@@ -324,18 +433,43 @@ impl Coordinator {
         let mut inputs_store = InputsStore::new();
 
         loop {
-            match receiver.recv().await? {
+            match Channels::recv(&mut receiver, "from_inverter").await? {
                 Packet(packet) => {
-                    self.process_inverter_packet(packet, &mut inputs_store)
-                        .await?;
+                    // one bad packet, or somewhere to send it being unavailable, must not stop us
+                    if let Err(e) = self
+                        .process_inverter_packet(packet, &mut inputs_store)
+                        .await
+                    {
+                        error!("{}", e);
+                    }
                 }
+                // see connected_receiver
+                Connected(_) => {}
+                // this loop holds no state so doesn't care about inverter disconnects
+                Disconnect(_) => {}
+                ResetFault(_) => {} // never sent to this channel
+                Shutdown => break,
+            }
+        }
+
+        Ok(())
+    }
+
+    // Separate to inverter_receiver as inverter_connected can take a while, and we still want to
+    // process packets while it is running.
+    async fn connected_receiver(&self) -> Result<()> {
+        use lxp::inverter::ChannelData::*;
+
+        let mut receiver = self.channels.from_inverter.subscribe();
+
+        loop {
+            match Channels::recv(&mut receiver, "connected").await? {
                 Connected(serial) => {
                     if let Err(e) = self.inverter_connected(serial).await {
                         error!("{}", e);
                     }
                 }
-                // this loop holds no state so doesn't care about inverter disconnects
-                Disconnect(_) => {}
+                Packet(_) | Disconnect(_) | ResetFault(_) => {}
                 Shutdown => break,
             }
         }
@@ -439,41 +573,46 @@ impl Coordinator {
 
         info!("Reading holding registers for inverter {}", datalog);
 
+        let mut holdings = Vec::new();
+
         // We can only read holding registers in blocks of 40. Provisionally,
         // there are 6 pages of 40 values.
-        self.read_hold(inverter.clone(), 0_u16, 40).await?;
-        self.read_hold(inverter.clone(), 40_u16, 40).await?;
-        self.read_hold(inverter.clone(), 80_u16, 40).await?;
-        self.read_hold(inverter.clone(), 120_u16, 40).await?;
-        self.read_hold(inverter.clone(), 160_u16, 40).await?;
-        self.read_hold(inverter.clone(), 200_u16, 40).await?;
+        for register in (0_u16..240).step_by(40) {
+            let result = commands::read_hold::ReadHold::new(
+                self.channels.clone(),
+                inverter.clone(),
+                register,
+                40,
+            )
+            .run_uncached()
+            .await;
+
+            match result {
+                Ok(Packet::TranslatedData(td)) => holdings.push(td),
+                Ok(packet) => warn!("unexpected reply to ReadHold: {:?}", packet),
+                // not all models have all of the registers, so try the rest
+                Err(e) if e.is::<lxp::inverter::Rejected>() => warn!("{}", e),
+                // anything else is a communication problem, so don't keep pestering it
+                Err(e) => {
+                    error!("{}", e);
+                    break;
+                }
+            }
+        }
 
         // Also send any special interpretive topics which are derived from
         // the holding registers.
-        //
-        // FIXME: this is a further 12 round-trips to the inverter to read values
-        // we have already taken, just above. We should be able to do better!
-        for num in &[1, 2, 3] {
-            self.read_time_register(
-                inverter.clone(),
-                commands::time_register_ops::Action::AcCharge(*num),
-            )
-            .await?;
-            self.read_time_register(
-                inverter.clone(),
-                commands::time_register_ops::Action::ChargePriority(*num),
-            )
-            .await?;
-            self.read_time_register(
-                inverter.clone(),
-                commands::time_register_ops::Action::ForcedDischarge(*num),
-            )
-            .await?;
-            self.read_time_register(
-                inverter.clone(),
-                commands::time_register_ops::Action::AcFirst(*num),
-            )
-            .await?;
+        use commands::time_register_ops::{Action, ReadTimeRegister};
+        for num in 1..=3 {
+            for action in [
+                Action::AcCharge(num),
+                Action::ChargePriority(num),
+                Action::ForcedDischarge(num),
+                Action::AcFirst(num),
+            ] {
+                ReadTimeRegister::new(self.channels.clone(), inverter.clone(), action)
+                    .publish_from(&holdings)?;
+            }
         }
 
         Ok(())
@@ -483,14 +622,16 @@ impl Coordinator {
         if self.config.influx().enabled() {
             let channel_data = influx::ChannelData::InputData(serde_json::to_value(&input)?);
             if self.channels.to_influx.send(channel_data).is_err() {
-                bail!("send(to_influx) failed - channel closed?");
+                // not fatal, and shouldn't stop us trying the database
+                error!("send(to_influx) failed - channel closed?");
             }
         }
 
         if self.config.have_enabled_database() {
             let channel_data = database::ChannelData::ReadInputAll(input);
             if self.channels.to_database.send(channel_data).is_err() {
-                bail!("send(to_database) failed - channel closed?");
+                // not fatal; the database might not be connected yet
+                error!("send(to_database) failed, no database connected - discarding data");
             }
         }
 
@@ -508,6 +649,10 @@ impl Coordinator {
                 DeviceFunction::ReadInput => mqtt::Message::for_input(td, publish_individual_input),
                 DeviceFunction::WriteSingle => mqtt::Message::for_hold(td),
                 DeviceFunction::WriteMulti => Ok(Vec::new()), // TODO, for_hold might just work
+                DeviceFunction::ReadHoldError
+                | DeviceFunction::ReadInputError
+                | DeviceFunction::WriteSingleError
+                | DeviceFunction::WriteMultiError => Ok(Vec::new()),
             },
             Packet::ReadParam(rp) => mqtt::Message::for_param(rp),
             Packet::WriteParam(_) => Ok(Vec::new()), // ignoring for now

@@ -3,8 +3,8 @@ use crate::prelude::*;
 use chrono::TimeZone;
 
 use lxp::{
-    inverter::WaitForReply,
     packet::{DeviceFunction, TranslatedData},
+    session::Session,
 };
 
 pub struct TimeSync {
@@ -26,18 +26,12 @@ impl TimeSync {
             values: vec![3, 0],
         });
 
-        let mut receiver = self.channels.from_inverter.subscribe();
+        let mut session = Session::new(&self.channels, &self.inverter).await;
+        if let Packet::TranslatedData(td) = session.request(&packet).await? {
+            if td.values.len() < 6 {
+                bail!("inverter time reply too short: {:?}", td.values);
+            }
 
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        if let Packet::TranslatedData(td) = receiver.wait_for_reply(&packet).await? {
             let year = td.values[0] as u32;
             let month = td.values[1] as u32;
             let day = td.values[2] as u32;
@@ -48,7 +42,7 @@ impl TimeSync {
             // pretend inverter is in Utc to avoid ambiguous time conversions and timezones
             let dt = chrono::Utc
                 .with_ymd_and_hms(2000 + year as i32, month, day, hour, minute, second)
-                .unwrap();
+                .single();
 
             // get current time in Utc, then add the appropriate offset so we can compare to
             // inverter time correctly
@@ -56,27 +50,33 @@ impl TimeSync {
                 chrono::Duration::seconds(chrono::Local::now().offset().local_minus_utc() as i64);
             let now = Utils::utc() + offset_in_sec;
 
-            debug!(
-                "inverter {} time difference is {}",
-                self.inverter.datalog(),
-                dt - now
-            );
-
             let limit = chrono::Duration::seconds(120);
 
-            if dt - now > limit || now - dt > limit {
+            let needs_update = match dt {
+                Some(dt) => {
+                    debug!(
+                        "inverter {} time difference is {}",
+                        self.inverter.datalog(),
+                        dt - now
+                    );
+
+                    dt - now > limit || now - dt > limit
+                }
+                None => {
+                    warn!(
+                        "inverter {} has an invalid time: {:?}",
+                        self.inverter.datalog(),
+                        td.values
+                    );
+
+                    true
+                }
+            };
+
+            if needs_update {
                 let packet = self.set_time_packet(now);
 
-                if self
-                    .channels
-                    .to_inverter
-                    .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-                    .is_err()
-                {
-                    bail!("send(to_inverter) failed - channel closed?");
-                }
-
-                if let Packet::TranslatedData(_) = receiver.wait_for_reply(&packet).await? {
+                if let Packet::TranslatedData(_) = session.request(&packet).await? {
                     debug!("time set ok");
                 } else {
                     warn!("time set didn't get confirmation reply!");

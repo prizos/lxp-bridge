@@ -1,8 +1,8 @@
 use crate::prelude::*;
 
 use lxp::{
-    inverter::WaitForReply,
     packet::{DeviceFunction, TranslatedData},
+    session::Session,
 };
 
 pub struct ReadInputs {
@@ -34,17 +34,7 @@ impl ReadInputs {
             values: self.count.to_le_bytes().to_vec(),
         });
 
-        let mut receiver = self.channels.from_inverter.subscribe();
-
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        receiver.wait_for_reply(&packet).await
+        let mut session = Session::new(&self.channels, &self.inverter).await;
+        session.request(&packet).await
     }
 }

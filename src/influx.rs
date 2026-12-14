@@ -61,7 +61,7 @@ impl Influx {
         loop {
             let mut line = LineBuilder::new(INPUTS_MEASUREMENT);
 
-            match receiver.recv().await? {
+            match Channels::recv(&mut receiver, "to_influx").await? {
                 Shutdown => break,
                 InputData(data) => {
                     for (key, value) in data.as_object().unwrap() {

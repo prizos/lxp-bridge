@@ -537,10 +537,20 @@ pub enum DeviceFunction {
     // UpdatePrepare = 33
     // UpdateSendData = 34
     // UpdateReset = 35
-    // ReadHoldError = 131
-    // ReadInputError = 132
-    // WriteSingleError = 134
-    // WriteMultiError = 144
+    ReadHoldError = 131,
+    ReadInputError = 132,
+    WriteSingleError = 134,
+    WriteMultiError = 144,
+}
+impl DeviceFunction {
+    // the inverter sets the top bit of the function it was asked for if it can't do it
+    pub fn is_error(&self) -> bool {
+        u8::from(*self) & 0x80 != 0
+    }
+
+    pub fn is_error_for(&self, request: DeviceFunction) -> bool {
+        u8::from(*self) == u8::from(request) | 0x80
+    }
 } // }}}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
@@ -783,6 +793,18 @@ impl TranslatedData {
             .collect()
     }
 
+    // Return a copy with just the given registers, if they are all here.
+    pub fn slice(&self, register: u16, count: u16) -> Option<Self> {
+        let start = usize::from(register.checked_sub(self.register)?) * 2;
+        let values = self.values.get(start..start + usize::from(count) * 2)?;
+
+        Some(Self {
+            register,
+            values: values.to_vec(),
+            ..self.clone()
+        })
+    }
+
     pub fn read_input(&self) -> Result<ReadInput> {
         // note len() is of Vec<u8>, so not register count
         match (self.register, self.values.len()) {
@@ -847,7 +869,7 @@ impl TranslatedData {
 
     fn decode(input: &[u8]) -> Result<Self> {
         let len = input.len();
-        if len < 38 {
+        if len < 36 {
             bail!("TranslatedData::decode packet too short");
         }
 
@@ -870,6 +892,21 @@ impl TranslatedData {
         let inverter = Serial::new(&data[2..12])?;
         let register = Utils::u16ify(data, 12);
 
+        if device_function.is_error() {
+            return Ok(Self {
+                datalog,
+                device_function,
+                inverter,
+                register,
+                values: data[14..].to_vec(), // error code
+            });
+        }
+
+        // everything else has at least one register, or a length byte and some registers
+        if len < 38 {
+            bail!("TranslatedData::decode packet too short");
+        }
+
         let mut value_len = 2;
         let mut value_offset = 14;
 
@@ -885,6 +922,13 @@ impl TranslatedData {
                 "TranslatedData::decode mismatch: values.len()={}, value_length_byte={}",
                 values.len(),
                 value_len
+            );
+        }
+
+        if values.is_empty() || values.len() % 2 != 0 {
+            bail!(
+                "TranslatedData::decode {} bytes is not whole registers",
+                values.len()
             );
         }
 
@@ -910,6 +954,7 @@ impl TranslatedData {
             ReadHold | ReadInput => !p1 && psi,
             WriteSingle => false,
             WriteMulti => !p1 && !psi,
+            ReadHoldError | ReadInputError | WriteSingleError | WriteMultiError => false,
         }
     }
 
@@ -1041,6 +1086,13 @@ impl ReadParam {
                 "ReadParam::decode mismatch: values.len()={}, value_length_byte={}",
                 values.len(),
                 value_len
+            );
+        }
+
+        if values.is_empty() || values.len() % 2 != 0 {
+            bail!(
+                "ReadParam::decode {} bytes is not whole registers",
+                values.len()
             );
         }
 
@@ -1201,7 +1253,7 @@ impl PacketCommon for WriteParam {
 pub struct Parser;
 impl Parser {
     pub fn parse(input: &[u8]) -> Result<Packet> {
-        let input_len = input.len() as u8;
+        let input_len = input.len();
         if input_len < 18 {
             bail!("packet less than 18 bytes?");
         }
@@ -1210,11 +1262,13 @@ impl Parser {
             bail!("invalid packet prefix");
         }
 
-        if input_len < input[4] - 6 {
+        // length in the packet excludes the first 6 bytes
+        let frame_len = 6 + usize::from(Utils::u16ify(input, 4));
+        if input_len < frame_len {
             bail!(
                 "Parser::parse mismatch: input.len()={},  frame_length={}",
                 input_len,
-                input[4] - 6
+                frame_len
             );
         }
 

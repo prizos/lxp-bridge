@@ -3,18 +3,46 @@ use crate::prelude::*;
 use {
     async_trait::async_trait,
     serde::{Serialize, Serializer},
-    tokio::io::{AsyncReadExt, AsyncWriteExt},
+    std::{cell::Cell, time::Duration},
+    tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{timeout, Instant},
+    },
 };
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// A new connection must receive something within this long, even if read_timeout is disabled
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum ChannelData {
     Connected(Serial),  // strictly speaking, these two only ever go
     Disconnect(Serial), // inverter->coordinator, but eh.
     Packet(Packet),     // this one goes both ways through the channel.
+    ResetFault(Serial), // coordinator->inverter; a human says we can try connecting again
     Shutdown,
 }
 pub type Sender = broadcast::Sender<ChannelData>;
 pub type Receiver = broadcast::Receiver<ChannelData>;
+
+// The inverter understood a request but refused to do it; usually because it doesn't have the
+// registers we asked for. Use downcast_ref to tell this apart from connection problems.
+#[derive(Debug)]
+pub struct Rejected(pub lxp::packet::TranslatedData);
+
+impl std::error::Error for Rejected {}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "inverter {} rejected request: {:?} register={} code={:?}",
+            self.0.datalog, self.0.device_function, self.0.register, self.0.values
+        )
+    }
+}
 
 // WaitForReply {{{
 #[async_trait]
@@ -30,7 +58,7 @@ pub trait WaitForReply {
 #[async_trait]
 impl WaitForReply for Receiver {
     async fn wait_for_reply(&mut self, packet: &Packet) -> Result<Packet> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
 
         loop {
             match (packet, self.try_recv()) {
@@ -38,11 +66,13 @@ impl WaitForReply for Receiver {
                     Packet::TranslatedData(td),
                     Ok(ChannelData::Packet(Packet::TranslatedData(reply))),
                 ) => {
-                    if td.datalog == reply.datalog
-                        && td.register == reply.register
-                        && td.device_function == reply.device_function
-                    {
-                        return Ok(Packet::TranslatedData(reply));
+                    if td.datalog == reply.datalog && td.register == reply.register {
+                        if td.device_function == reply.device_function {
+                            return Ok(Packet::TranslatedData(reply));
+                        }
+                        if reply.device_function.is_error_for(td.device_function) {
+                            return Err(Rejected(reply).into());
+                        }
                     }
                 }
                 (Packet::ReadParam(rp), Ok(ChannelData::Packet(Packet::ReadParam(reply)))) => {
@@ -56,6 +86,7 @@ impl WaitForReply for Receiver {
                     }
                 }
                 (_, Ok(ChannelData::Packet(_))) => {} // TODO ReadParam and WriteParam
+                (_, Ok(ChannelData::ResetFault(_))) => {} // never sent to this channel
                 (_, Ok(ChannelData::Connected(_))) => {} // Breaks on channel overflow, but we have a timeout
                 (_, Ok(ChannelData::Disconnect(inverter_datalog))) => {
                     if inverter_datalog == packet.datalog() {
@@ -131,6 +162,7 @@ impl std::fmt::Debug for Serial {
 pub struct Inverter {
     config: ConfigWrapper,
     host: String,
+    port: u16,
     channels: Channels,
 }
 
@@ -142,34 +174,122 @@ impl Inverter {
         Self {
             config,
             host,
+            port: inverter.port(),
             channels,
         }
     }
 
     pub fn config(&self) -> config::Inverter {
         self.config
-            .inverter_with_host(&self.host)
+            .enabled_inverter_at(&self.host, self.port)
             .expect("can't find my inverter")
     }
 
+    // If we lose the connection, reconnect once. If that fails, or doesn't result in a connection
+    // which stays healthy, stop and wait for a human.
     pub async fn start(&self) -> Result<()> {
-        while let Err(e) = self.connect().await {
-            error!("inverter {}: {}", self.config().datalog(), e);
-            info!("inverter {}: reconnecting in 5s", self.config().datalog());
-            self.channels
+        let mut reconnect = lxp::reconnect::Reconnect::default();
+
+        self.publish_state("connecting");
+
+        loop {
+            let last_packet = Cell::new(None);
+            let mut connected_at = None;
+
+            let err = match self.connect().await {
+                Ok(stream) => {
+                    connected_at = Some(Instant::now());
+                    match self.communicate(stream, &last_packet).await {
+                        Ok(()) => break,
+                        Err(err) => err,
+                    }
+                }
+                Err(err) => err,
+            };
+
+            let datalog = self.config().datalog();
+            error!("inverter {}: {}", datalog, err);
+
+            // kill any waiting readers. an error only means that there weren't any
+            let _ = self
+                .channels
                 .from_inverter
-                .send(ChannelData::Disconnect(self.config().datalog()))?; // kill any waiting readers
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                .send(ChannelData::Disconnect(datalog));
+
+            let healthy_for = match (connected_at, last_packet.get()) {
+                (Some(from), Some(to)) => to - from,
+                _ => Duration::ZERO,
+            };
+
+            if reconnect.allowed(healthy_for) {
+                let delay = self.config().reconnect_delay();
+                info!(
+                    "inverter {}: reconnecting once, in {}s",
+                    datalog,
+                    delay.as_secs()
+                );
+                self.publish_state("connecting");
+                tokio::time::sleep(delay).await;
+            } else {
+                error!(
+                    "inverter {}: FAULT: reconnecting didn't help, so not trying again. check the \
+                     inverter, then publish to {}/cmd/{}/reset_fault or restart lxp-bridge",
+                    datalog,
+                    self.config.mqtt().namespace(),
+                    datalog
+                );
+                if !self.wait_for_reset().await? {
+                    break;
+                }
+                info!("inverter {}: fault reset, connecting", datalog);
+                self.publish_state("connecting");
+                reconnect = Default::default();
+            }
         }
 
         Ok(())
+    }
+
+    // Wait for a human to tell us to try again. Returns false if we're shutting down instead.
+    async fn wait_for_reset(&self) -> Result<bool> {
+        let mut receiver = self.channels.to_inverter.subscribe();
+
+        // only once we're subscribed, so that a quick response to this can't be missed
+        self.publish_state("fault");
+
+        loop {
+            match Channels::recv(&mut receiver, "to_inverter").await? {
+                ChannelData::ResetFault(datalog) if datalog == self.config().datalog() => {
+                    return Ok(true)
+                }
+                ChannelData::Shutdown => return Ok(false),
+                _ => {}
+            }
+        }
+    }
+
+    // Retained, so that it's obvious when someone needs to do something about a fault
+    fn publish_state(&self, state: &str) {
+        if self.config.mqtt().enabled() {
+            let message = mqtt::Message {
+                topic: format!("{}/connection", self.config().datalog()),
+                retain: true,
+                payload: state.to_string(),
+            };
+
+            // an error only means that nobody is interested
+            let _ = self
+                .channels
+                .to_mqtt
+                .send(mqtt::ChannelData::Message(message));
+        }
     }
 
     pub fn stop(&self) {
         let _ = self.channels.to_inverter.send(ChannelData::Shutdown);
     }
 
-    async fn connect(&self) -> Result<()> {
+    async fn connect(&self) -> Result<tokio::net::TcpStream> {
         use net2::TcpStreamExt; // for set_keepalive
 
         info!(
@@ -181,38 +301,63 @@ impl Inverter {
 
         let inverter_hp = (self.config().host().to_owned(), self.config().port());
 
-        let stream = tokio::net::TcpStream::connect(inverter_hp).await?;
+        let stream = timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(inverter_hp))
+            .await
+            .map_err(|_| anyhow!("timed out connecting"))??;
         let std_stream = stream.into_std()?;
-        std_stream.set_keepalive(Some(std::time::Duration::new(60, 0)))?;
-        let (reader, writer) = tokio::net::TcpStream::from_std(std_stream)?.into_split();
+        std_stream.set_keepalive(Some(Duration::new(60, 0)))?;
+
+        Ok(tokio::net::TcpStream::from_std(std_stream)?)
+    }
+
+    // last_packet is updated whenever we receive something we can decode
+    async fn communicate(
+        &self,
+        stream: tokio::net::TcpStream,
+        last_packet: &Cell<Option<Instant>>,
+    ) -> Result<()> {
+        let (reader, writer) = stream.into_split();
 
         info!("inverter {}: connected!", self.config().datalog());
-        self.channels
-            .from_inverter
-            .send(ChannelData::Connected(self.config().datalog()))?;
 
-        futures::try_join!(self.sender(writer), self.receiver(reader))?;
+        // an error here only means nobody is interested
+        let _ = self
+            .channels
+            .from_inverter
+            .send(ChannelData::Connected(self.config().datalog()));
+
+        futures::try_join!(self.sender(writer), self.receiver(reader, last_packet))?;
 
         Ok(())
     }
 
     // inverter -> coordinator
-    async fn receiver(&self, mut socket: tokio::net::tcp::OwnedReadHalf) -> Result<()> {
-        use std::time::Duration;
-        use tokio::time::timeout;
+    async fn receiver(
+        &self,
+        mut socket: tokio::net::tcp::OwnedReadHalf,
+        last_packet: &Cell<Option<Instant>>,
+    ) -> Result<()> {
         use {bytes::BytesMut, tokio_util::codec::Decoder};
 
         let mut buf = BytesMut::new();
         let mut decoder = lxp::packet_decoder::PacketDecoder::new();
 
+        let connected_at = Instant::now();
+
         loop {
             // read_buf appends to buf rather than overwrite existing data
             let future = socket.read_buf(&mut buf);
-            let read_timeout = self.config().read_timeout();
-            let len = if read_timeout > 0 {
-                match timeout(Duration::from_millis(read_timeout * 1000), future).await {
+            let read_timeout = match (self.config().read_timeout(), last_packet.get()) {
+                (0, None) => Some(VERIFY_TIMEOUT),
+                (0, Some(_)) => None,
+                (seconds, _) => Some(Duration::from_secs(seconds)),
+            };
+            let len = if let Some(read_timeout) = read_timeout {
+                // bytes we can't decode don't count as having received something
+                let since = last_packet.get().unwrap_or(connected_at);
+                match tokio::time::timeout_at(since + read_timeout, future).await {
                     Ok(r) => r,
-                    Err(_) => bail!("no data for {} seconds", read_timeout),
+                    Err(_) => bail!("no data for {} seconds", read_timeout.as_secs()),
                 }
             } else {
                 future.await
@@ -226,6 +371,10 @@ impl Inverter {
             }
 
             while let Some(packet) = decoder.decode(&mut buf)? {
+                if last_packet.replace(Some(Instant::now())).is_none() {
+                    info!("inverter {}: receiving data", self.config().datalog());
+                    self.publish_state("connected");
+                }
                 self.handle_incoming_packet(packet.clone())?;
 
                 self.compare_datalog(packet.datalog()); // all packets have datalog serial
@@ -265,10 +414,11 @@ impl Inverter {
         use ChannelData::*;
 
         loop {
-            match receiver.recv().await? {
+            match Channels::recv(&mut receiver, "to_inverter").await? {
                 Shutdown => break,
                 // this doesn't actually happen yet; (Dis)connect is never sent to this channel
                 Connected(_) => {}
+                ResetFault(_) => {} // we're connected, so there's nothing to reset
                 Disconnect(_) => bail!("sender exiting due to ChannelData::Disconnect"),
                 Packet(packet) => {
                     // this works, but needs more thought. because we only fix it here, immediately
@@ -280,7 +430,9 @@ impl Inverter {
                         //debug!("inverter {}: TX {:?}", self.config.datalog, packet);
                         let bytes = lxp::packet::TcpFrameFactory::build(&packet);
                         debug!("inverter {}: TX {:?}", self.config().datalog(), bytes);
-                        socket.write_all(&bytes).await?
+                        timeout(WRITE_TIMEOUT, socket.write_all(&bytes))
+                            .await
+                            .map_err(|_| anyhow!("timed out writing"))??;
                     }
                 }
             }

@@ -49,6 +49,10 @@ schema:
     datalog: str
     heartbeats: bool
     publish_holdings_on_connect: bool
+    read_timeout: int(0,)?
+    reconnect_delay_seconds: int(0,)?
+    request_interval_ms: int(0,)?
+    hold_cache_seconds: int(0,)?
   databases:
   - enabled: bool
     url: url

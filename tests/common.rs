@@ -24,6 +24,9 @@ impl Factory {
             heartbeats: None,
             publish_holdings_on_connect: None,
             read_timeout: None,
+            reconnect_delay_seconds: None,
+            request_interval_ms: None,
+            hold_cache_seconds: None,
         }
     }
 
@@ -263,4 +266,98 @@ pub fn unwrap_database_channeldata_read_input_all(
 
 pub fn type_of<T>(_: &T) -> &str {
     std::any::type_name::<T>()
+}
+
+// Build a frame as sent by the inverter. data is everything from the address to the last value.
+pub fn inverter_frame(data: &[u8]) -> Vec<u8> {
+    let mut r = vec![161, 26, 2, 0];
+    r.extend_from_slice(&(data.len() as u16 + 16).to_le_bytes());
+    r.extend_from_slice(&[1, 194]);
+    r.extend_from_slice(b"2222222222");
+    r.extend_from_slice(&(data.len() as u16 + 2).to_le_bytes());
+    r.extend_from_slice(data);
+    r.extend_from_slice(&crc16::State::<crc16::MODBUS>::calculate(data).to_le_bytes());
+    r
+}
+
+// ReadHold/ReadInput reply
+pub fn read_reply_frame(function: u8, register: u16, values: &[u8]) -> Vec<u8> {
+    let mut data = vec![1, function];
+    data.extend_from_slice(b"5555555555");
+    data.extend_from_slice(&register.to_le_bytes());
+    data.push(values.len() as u8);
+    data.extend_from_slice(values);
+    inverter_frame(&data)
+}
+
+pub fn error_reply_frame(function: u8, register: u16, code: u8) -> Vec<u8> {
+    let mut data = vec![1, function | 0x80];
+    data.extend_from_slice(b"5555555555");
+    data.extend_from_slice(&register.to_le_bytes());
+    data.push(code);
+    inverter_frame(&data)
+}
+
+pub fn translated_data(
+    device_function: lxp::packet::DeviceFunction,
+    register: u16,
+    values: Vec<u8>,
+) -> lxp::packet::TranslatedData {
+    lxp::packet::TranslatedData {
+        datalog: Factory::inverter().datalog(),
+        device_function,
+        inverter: Factory::inverter().serial(),
+        register,
+        values,
+    }
+}
+
+type Requests = std::cell::RefCell<Vec<(tokio::time::Instant, lxp::packet::TranslatedData)>>;
+
+// Pretend to be an inverter that answers everything, taking 100ms each time. Never returns.
+// Registers from reject_from upwards don't exist. Other registers have their own number as a value.
+pub async fn fake_inverter(channels: &Channels, reject_from: u16, requests: &Requests) {
+    use lxp::packet::DeviceFunction::*;
+
+    let mut receiver = channels.to_inverter.subscribe();
+
+    loop {
+        let packet = unwrap_inverter_channeldata_packet(receiver.recv().await.unwrap());
+        let mut td = match packet {
+            Packet::TranslatedData(td) => td,
+            _ => panic!("unexpected packet"),
+        };
+
+        if td.datalog != Factory::inverter().datalog() {
+            continue; // not for us
+        }
+
+        requests
+            .borrow_mut()
+            .push((tokio::time::Instant::now(), td.clone()));
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        if td.register >= reject_from {
+            td.device_function = match td.device_function {
+                ReadHold => ReadHoldError,
+                ReadInput => ReadInputError,
+                WriteSingle => WriteSingleError,
+                _ => WriteMultiError,
+            };
+            td.values = vec![2];
+        } else if matches!(td.device_function, ReadHold | ReadInput) {
+            let count = Utils::u16ify(&td.values, 0);
+            td.values = (td.register..td.register + count)
+                .flat_map(|r| r.to_le_bytes())
+                .collect();
+        }
+
+        channels
+            .from_inverter
+            .send(lxp::inverter::ChannelData::Packet(Packet::TranslatedData(
+                td,
+            )))
+            .unwrap();
+    }
 }

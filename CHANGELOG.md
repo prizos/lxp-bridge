@@ -3,6 +3,24 @@
 * Reconnect to inverter after 15 minutes of not receiving any data (#223)
 * Fix max/min cell temperature/voltage decoding as reported from BMS (#227)
 * Add more HA entities: max/min cell temp/voltage, more charge powers (#228)
+* Reduce load on the inverter's network interface:
+  * Only reconnect once, after 60 seconds (`reconnect_delay_seconds`). If no data is then received, or
+    the connection is lost again within 15 minutes, stop until told to continue by publishing to
+    `lxp/cmd/{datalog}/reset_fault`. Previously retried every 5 seconds forever
+  * Publish connection state to `lxp/{datalog}/connection`: `connecting`, `connected` or `fault`
+  * Add timeouts to connecting and sending
+  * Ignore packets that can't be decoded instead of reconnecting
+  * Handle error replies from the inverter; the command fails immediately
+  * Only send one request at a time, with a gap in between (`request_interval_ms`, default 250)
+  * Reuse recently read holding registers (`hold_cache_seconds`, default 5)
+  * Merge identical read commands that are waiting to be sent
+  * `publish_holdings_on_connect` now takes 6 requests instead of 18
+  * Only connect once if multiple inverters are configured with the same host and port
+* Commands that have been waiting for over 30 seconds now fail instead of being sent late
+* Don't exit if a database is unavailable, timesync fails, or a non-UTF8 MQTT message is received
+* Fix commands being ignored after the MQTT broker restarts
+* Fix inverters with the same host but different ports all using the first one's config
+* Fix decoding of packets of 256-273 bytes
 
 
 # 0.13.0 - 27th October 2023

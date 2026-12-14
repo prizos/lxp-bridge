@@ -36,6 +36,9 @@ pub struct Inverter {
     pub heartbeats: Option<bool>,
     pub publish_holdings_on_connect: Option<bool>,
     pub read_timeout: Option<u64>,
+    pub reconnect_delay_seconds: Option<u64>,
+    pub request_interval_ms: Option<u64>,
+    pub hold_cache_seconds: Option<u64>,
 }
 impl Inverter {
     pub fn enabled(&self) -> bool {
@@ -68,6 +71,21 @@ impl Inverter {
 
     pub fn read_timeout(&self) -> u64 {
         self.read_timeout.unwrap_or(900) // 15 minutes
+    }
+
+    // how long to wait before our only attempt at reconnecting
+    pub fn reconnect_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.reconnect_delay_seconds.unwrap_or(60))
+    }
+
+    // minimum gap between a request finishing and the next one being sent
+    pub fn request_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.request_interval_ms.unwrap_or(250))
+    }
+
+    // how long a holding register we've read can be reused for. 0 always asks the inverter.
+    pub fn hold_cache(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.hold_cache_seconds.unwrap_or(5))
     }
 } // }}}
 
@@ -253,11 +271,31 @@ impl ConfigWrapper {
             .collect()
     }
 
-    pub fn inverter_with_host(&self, host: &str) -> Option<Inverter> {
-        self.inverters()
-            .iter()
-            .find(|inverter| inverter.host == host)
-            .cloned()
+    pub fn enabled_inverter_at(&self, host: &str, port: u16) -> Option<Inverter> {
+        self.enabled_inverters()
+            .into_iter()
+            .find(|inverter| inverter.host == host && inverter.port == port)
+    }
+
+    // The enabled inverters we should connect to; like enabled_inverters() but with only the first
+    // for each host and port, so that we never open more than one connection to a datalogger.
+    pub fn inverters_to_connect(&self) -> Vec<Inverter> {
+        let mut r: Vec<Inverter> = Vec::new();
+
+        for inverter in self.enabled_inverters() {
+            if r.iter()
+                .any(|i| i.host == inverter.host && i.port == inverter.port)
+            {
+                warn!(
+                    "inverter {} (datalog {}) is also at {}:{}, sharing the connection",
+                    inverter.serial, inverter.datalog, inverter.host, inverter.port
+                );
+            } else {
+                r.push(inverter);
+            }
+        }
+
+        r
     }
 
     pub fn enabled_inverter_with_datalog(&self, datalog: Serial) -> Option<Inverter> {

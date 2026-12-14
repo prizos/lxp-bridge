@@ -1,8 +1,8 @@
 use crate::prelude::*;
 
 use lxp::{
-    inverter::WaitForReply,
     packet::{DeviceFunction, TranslatedData},
+    session::Session,
 };
 
 use serde::Serialize;
@@ -68,47 +68,61 @@ impl ReadTimeRegister {
     }
 
     pub async fn run(&self) -> Result<()> {
+        let register = self.action.register()?;
+
+        let mut session = Session::new(&self.channels, &self.inverter).await;
+
+        if let Some(td) = session.cached_holdings(register, 2) {
+            return self.publish(&td);
+        }
+
         let packet = Packet::TranslatedData(TranslatedData {
             datalog: self.inverter.datalog(),
             device_function: DeviceFunction::ReadHold,
             inverter: self.inverter.serial(),
-            register: self.action.register()?,
+            register,
             values: vec![2, 0],
         });
 
-        let mut receiver = self.channels.from_inverter.subscribe();
-
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        let reply = receiver.wait_for_reply(&packet).await?;
-
-        if let Packet::TranslatedData(td) = reply {
-            let payload = MqttReplyPayload {
-                start: format!("{:02}:{:02}", td.values[0], td.values[1]),
-                end: format!("{:02}:{:02}", td.values[2], td.values[3]),
-            };
-            let message = mqtt::Message {
-                topic: self.action.mqtt_reply_topic(td.datalog),
-                retain: true,
-                payload: serde_json::to_string(&payload)?,
-            };
-            let channel_data = mqtt::ChannelData::Message(message);
-
-            if self.channels.to_mqtt.send(channel_data).is_err() {
-                bail!("send(to_mqtt) failed - channel closed?");
-            }
-
-            Ok(())
+        if let Packet::TranslatedData(td) = session.request(&packet).await? {
+            self.publish(&td)
         } else {
             bail!("didn't get expected reply from inverter");
         }
+    }
+
+    // Publish using holding registers we've already read, without asking the inverter for anything.
+    // Does nothing if the registers for this action aren't in there.
+    pub fn publish_from(&self, holdings: &[TranslatedData]) -> Result<()> {
+        let register = self.action.register()?;
+
+        match holdings.iter().find_map(|td| td.slice(register, 2)) {
+            Some(td) => self.publish(&td),
+            None => Ok(()),
+        }
+    }
+
+    fn publish(&self, td: &TranslatedData) -> Result<()> {
+        if td.values.len() < 4 {
+            bail!("time register reply too short: {:?}", td.values);
+        }
+
+        let payload = MqttReplyPayload {
+            start: format!("{:02}:{:02}", td.values[0], td.values[1]),
+            end: format!("{:02}:{:02}", td.values[2], td.values[3]),
+        };
+        let message = mqtt::Message {
+            topic: self.action.mqtt_reply_topic(td.datalog),
+            retain: true,
+            payload: serde_json::to_string(&payload)?,
+        };
+        let channel_data = mqtt::ChannelData::Message(message);
+
+        if self.channels.to_mqtt.send(channel_data).is_err() {
+            bail!("send(to_mqtt) failed - channel closed?");
+        }
+
+        Ok(())
     }
 }
 
@@ -135,9 +149,13 @@ impl SetTimeRegister {
     }
 
     pub async fn run(&self) -> Result<()> {
-        self.set_register(self.action.register()?, &self.values[0..2])
+        let register = self.action.register()?;
+
+        let mut session = Session::new(&self.channels, &self.inverter).await;
+
+        self.set_register(&mut session, register, &self.values[0..2])
             .await?;
-        self.set_register(self.action.register()? + 1, &self.values[2..4])
+        self.set_register(&mut session, register + 1, &self.values[2..4])
             .await?;
 
         // FIXME: If we only update one of the two registers, we should probably
@@ -160,7 +178,12 @@ impl SetTimeRegister {
         Ok(())
     }
 
-    async fn set_register(&self, register: u16, values: &[u8]) -> Result<()> {
+    async fn set_register(
+        &self,
+        session: &mut Session<'_>,
+        register: u16,
+        values: &[u8],
+    ) -> Result<()> {
         let packet = Packet::TranslatedData(TranslatedData {
             datalog: self.inverter.datalog(),
             device_function: DeviceFunction::WriteSingle,
@@ -169,18 +192,7 @@ impl SetTimeRegister {
             register,
         });
 
-        let mut receiver = self.channels.from_inverter.subscribe();
-
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        let reply = receiver.wait_for_reply(&packet).await?;
+        let reply = session.request(&packet).await?;
         if let Packet::TranslatedData(td) = reply {
             if td.values != values {
                 bail!(

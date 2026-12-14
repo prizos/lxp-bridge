@@ -341,9 +341,11 @@ impl Mqtt {
 
         let (client, eventloop) = AsyncClient::new(options, 10);
 
+        let connected = tokio::sync::Notify::new();
+
         futures::try_join!(
-            self.setup(client.clone()),
-            self.receiver(eventloop),
+            self.setup_on_connect(client.clone(), &connected),
+            self.receiver(eventloop, &connected),
             self.sender(client)
         )?;
 
@@ -356,7 +358,20 @@ impl Mqtt {
         let _ = self.channels.from_mqtt.send(ChannelData::Shutdown);
     }
 
-    async fn setup(&self, client: AsyncClient) -> Result<()> {
+    // The broker forgets our subscriptions when we disconnect, so this needs doing every time.
+    // It can't be done by receiver, as that has to keep polling for client to make progress.
+    async fn setup_on_connect(
+        &self,
+        client: AsyncClient,
+        connected: &tokio::sync::Notify,
+    ) -> Result<()> {
+        loop {
+            connected.notified().await;
+            self.setup(&client).await?;
+        }
+    }
+
+    async fn setup(&self, client: &AsyncClient) -> Result<()> {
         client
             .publish(self.lwt_topic(), QoS::AtLeastOnce, true, "online")
             .await?;
@@ -394,7 +409,11 @@ impl Mqtt {
     }
 
     // mqtt -> coordinator
-    async fn receiver(&self, mut eventloop: EventLoop) -> Result<()> {
+    async fn receiver(
+        &self,
+        mut eventloop: EventLoop,
+        connected: &tokio::sync::Notify,
+    ) -> Result<()> {
         loop {
             if self.shutdown {
                 break;
@@ -407,6 +426,7 @@ impl Mqtt {
                     Ok(Event::Incoming(Incoming::Publish(publish))) => {
                         self.handle_message(publish)?;
                     }
+                    Ok(Event::Incoming(Incoming::ConnAck(_))) => connected.notify_one(),
                     Err(e) => {
                         // should automatically reconnect on next poll()..
                         error!("{}", e);
@@ -423,15 +443,24 @@ impl Mqtt {
         Ok(())
     }
 
-    fn handle_message(&self, publish: Publish) -> Result<()> {
+    pub fn handle_message(&self, publish: Publish) -> Result<()> {
         // remove the namespace, including the first /
         // doing it this way means we don't break if namespace happens to contain a /
         let topic = publish.topic[self.config.mqtt().namespace().len() + 1..].to_owned();
 
+        let payload = match String::from_utf8(publish.payload.to_vec()) {
+            Ok(payload) => payload,
+            Err(err) => {
+                // must not be fatal; if this was a retained message we'd get it again on restart
+                error!("ignoring message on {}: {}", publish.topic, err);
+                return Ok(());
+            }
+        };
+
         let message = Message {
             topic,
             retain: publish.retain,
-            payload: String::from_utf8(publish.payload.to_vec())?,
+            payload,
         };
         debug!("RX: {:?}", message);
         if self
@@ -453,7 +482,7 @@ impl Mqtt {
         let mut receiver = self.channels.to_mqtt.subscribe();
 
         loop {
-            match receiver.recv().await? {
+            match Channels::recv(&mut receiver, "to_mqtt").await? {
                 Shutdown => break,
                 Message(message) => {
                     let topic = format!("{}/{}", self.config.mqtt().namespace(), message.topic);

@@ -50,7 +50,7 @@ pub async fn app() -> Result<()> {
     let coordinator = Coordinator::new(config.clone(), channels.clone());
 
     let inverters = config
-        .enabled_inverters()
+        .inverters_to_connect()
         .into_iter()
         .map(|inverter| Inverter::new(config.clone(), &inverter, channels.clone()))
         .collect();
@@ -61,13 +61,15 @@ pub async fn app() -> Result<()> {
         .map(|database| Database::new(database, channels.clone()))
         .collect();
 
+    // these are started in order. inverters must be last so that everything else is already
+    // subscribed to the channels by the time the first one connects.
     futures::try_join!(
+        coordinator.start(),
         start_databases(databases),
-        start_inverters(inverters),
         scheduler.start(),
         mqtt.start(),
         influx.start(),
-        coordinator.start()
+        start_inverters(inverters)
     )?;
 
     Ok(())
@@ -76,7 +78,11 @@ pub async fn app() -> Result<()> {
 async fn start_databases(databases: Vec<Database>) -> Result<()> {
     let futures = databases.iter().map(|d| d.start());
 
-    futures::future::join_all(futures).await;
+    for result in futures::future::join_all(futures).await {
+        if let Err(err) = result {
+            error!("database stopped: {:?}", err);
+        }
+    }
 
     Ok(())
 }
@@ -84,7 +90,11 @@ async fn start_databases(databases: Vec<Database>) -> Result<()> {
 async fn start_inverters(inverters: Vec<Inverter>) -> Result<()> {
     let futures = inverters.iter().map(|i| i.start());
 
-    futures::future::join_all(futures).await;
+    for result in futures::future::join_all(futures).await {
+        if let Err(err) = result {
+            error!("inverter stopped: {:?}", err);
+        }
+    }
 
     Ok(())
 }

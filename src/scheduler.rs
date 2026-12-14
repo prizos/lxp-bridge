@@ -38,8 +38,9 @@ impl Scheduler {
                 let local_next: DateTime<Local> = DateTime::from(next);
                 info!("next timesync at {}, sleeping for {}", local_next, sleep);
 
-                tokio::time::sleep(sleep.to_std()?).await;
-                self.timesync().await?;
+                // to_std fails if negative, ie next has already passed
+                tokio::time::sleep(sleep.to_std().unwrap_or_default()).await;
+                self.timesync().await;
             }
         } else {
             info!("timesync_cron config not found, skipping");
@@ -50,17 +51,22 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn timesync(&self) -> Result<()> {
+    async fn timesync(&self) {
         info!("timesync starting");
 
         for inverter in self.config.enabled_inverters() {
-            coordinator::commands::timesync::TimeSync::new(self.channels.clone(), inverter)
-                .run()
-                .await?;
+            let datalog = inverter.datalog();
+
+            // the inverter being unavailable isn't fatal, we'll try again next time
+            if let Err(e) =
+                coordinator::commands::timesync::TimeSync::new(self.channels.clone(), inverter)
+                    .run()
+                    .await
+            {
+                error!("timesync for inverter {} failed: {}", datalog, e);
+            }
         }
 
         info!("timesync complete");
-
-        Ok(())
     }
 }

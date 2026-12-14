@@ -1,8 +1,8 @@
 use crate::prelude::*;
 
 use lxp::{
-    inverter::WaitForReply,
     packet::{DeviceFunction, TranslatedData},
+    session::Session,
 };
 
 pub struct ReadHold {
@@ -25,7 +25,31 @@ impl ReadHold {
         }
     }
 
+    // If we've only just read these registers, publish them again instead of asking the inverter.
     pub async fn run(&self) -> Result<Packet> {
+        let session = Session::new(&self.channels, &self.inverter).await;
+
+        if let Some(td) = session.cached_holdings(self.register, self.count) {
+            for message in mqtt::Message::for_hold(td.clone())? {
+                let channel_data = mqtt::ChannelData::Message(message);
+                if self.channels.to_mqtt.send(channel_data).is_err() {
+                    bail!("send(to_mqtt) failed - channel closed?");
+                }
+            }
+
+            return Ok(Packet::TranslatedData(td));
+        }
+
+        self.request(session).await
+    }
+
+    // Always ask the inverter.
+    pub async fn run_uncached(&self) -> Result<Packet> {
+        self.request(Session::new(&self.channels, &self.inverter).await)
+            .await
+    }
+
+    async fn request(&self, mut session: Session<'_>) -> Result<Packet> {
         let packet = Packet::TranslatedData(TranslatedData {
             datalog: self.inverter.datalog(),
             device_function: DeviceFunction::ReadHold,
@@ -34,17 +58,6 @@ impl ReadHold {
             values: self.count.to_le_bytes().to_vec(),
         });
 
-        let mut receiver = self.channels.from_inverter.subscribe();
-
-        if self
-            .channels
-            .to_inverter
-            .send(lxp::inverter::ChannelData::Packet(packet.clone()))
-            .is_err()
-        {
-            bail!("send(to_inverter) failed - channel closed?");
-        }
-
-        receiver.wait_for_reply(&packet).await
+        session.request(&packet).await
     }
 }

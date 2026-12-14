@@ -97,12 +97,22 @@ impl Database {
         Ok(())
     }
 
-    async fn inserter(&self) -> Result<()> {
+    async fn connect_and_migrate(&self) -> Result<()> {
         self.connect().await?;
 
         info!("database connected");
 
-        self.migrate().await?;
+        self.migrate().await
+    }
+
+    async fn inserter(&self) -> Result<()> {
+        // this can never work so don't retry it
+        self.database()?;
+
+        while let Err(err) = self.connect_and_migrate().await {
+            error!("database not available: {:?} - retrying in 30s", err);
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
 
         let mut receiver = self.channels.to_database.subscribe();
 
@@ -156,7 +166,7 @@ impl Database {
         loop {
             use ChannelData::*;
 
-            match receiver.recv().await? {
+            match Channels::recv(&mut receiver, "to_database").await? {
                 Shutdown => break,
                 ReadInputAll(data) => {
                     while let Err(err) = self.insert(&query, &data).await {

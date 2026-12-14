@@ -190,3 +190,256 @@ async fn complete_path_read_hold_command() {
 
     futures::try_join!(coordinator.start(), tf).unwrap();
 }
+
+fn connect_config() -> ConfigWrapper {
+    let config = Factory::example_config_wrapped();
+    config.influx_mut().enabled = false;
+    config.set_inverters(vec![config::Inverter {
+        publish_holdings_on_connect: Some(true),
+        ..Factory::inverter()
+    }]);
+    config
+}
+
+fn drain(receiver: &mut broadcast::Receiver<mqtt::ChannelData>) -> Vec<mqtt::Message> {
+    let mut r = Vec::new();
+    while let Ok(mqtt::ChannelData::Message(message)) = receiver.try_recv() {
+        r.push(message);
+    }
+    r
+}
+
+fn command(topic: &str, payload: &str) -> mqtt::ChannelData {
+    mqtt::ChannelData::Message(mqtt::Message {
+        topic: topic.to_owned(),
+        retain: false,
+        payload: payload.to_owned(),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn publishes_holdings_on_connect() {
+    common_setup();
+
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(connect_config(), channels.clone());
+    let mut to_mqtt = channels.to_mqtt.subscribe();
+    let requests = Default::default();
+
+    // last block doesn't exist on this inverter
+    tokio::select! {
+        biased; // poll in order, so things are subscribed before they are needed
+        _ = fake_inverter(&channels, 200, &requests) => {}
+        r = coordinator.start() => panic!("coordinator exited: {:?}", r),
+        _ = async {
+            channels
+                .from_inverter
+                .send(lxp::inverter::ChannelData::Connected(Factory::inverter().datalog()))
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        } => {}
+    }
+
+    // one request per block and nothing else
+    let registers: Vec<_> = requests.borrow().iter().map(|r| r.1.register).collect();
+    assert_eq!(registers, vec![0, 40, 80, 120, 160, 200]);
+
+    let messages = drain(&mut to_mqtt);
+    for (topic, register) in [
+        ("ac_charge", 68),
+        ("charge_priority", 76),
+        ("forced_discharge", 84),
+        ("ac_first", 152),
+    ] {
+        for num in 1..=3 {
+            let start = register + (num - 1) * 2;
+            let message = messages
+                .iter()
+                .find(|m| m.topic == format!("2222222222/{}/{}", topic, num))
+                .unwrap_or_else(|| panic!("no {}/{}", topic, num));
+            assert_eq!(
+                message.payload,
+                format!(
+                    "{{\"start\":\"{}:00\",\"end\":\"{}:00\"}}",
+                    start,
+                    start + 1
+                )
+            );
+        }
+    }
+    assert!(messages.iter().any(|m| m.topic == "2222222222/hold/199"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_reading_holdings_if_inverter_does_not_reply() {
+    common_setup();
+
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(connect_config(), channels.clone());
+    let mut to_inverter = channels.to_inverter.subscribe();
+
+    tokio::select! {
+        biased; // poll in order, so things are subscribed before they are needed
+        r = coordinator.start() => panic!("coordinator exited: {:?}", r),
+        _ = async {
+            channels
+                .from_inverter
+                .send(lxp::inverter::ChannelData::Connected(Factory::inverter().datalog()))
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        } => {}
+    }
+
+    assert!(to_inverter.try_recv().is_ok());
+    assert_eq!(to_inverter.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test(start_paused = true)]
+async fn survives_unavailable_database() {
+    common_setup();
+
+    let config = connect_config();
+    config.databases_mut()[0].enabled = true;
+
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(config, channels.clone());
+    let mut to_mqtt = channels.to_mqtt.subscribe();
+
+    // nothing is subscribed to to_database
+    tokio::select! {
+        biased; // poll in order, so things are subscribed before they are needed
+        r = coordinator.start() => panic!("coordinator exited: {:?}", r),
+        _ = async {
+            for _ in 0..2 {
+                channels
+                    .from_inverter
+                    .send(lxp::inverter::ChannelData::Packet(Packet::TranslatedData(
+                        translated_data(lxp::packet::DeviceFunction::ReadInput, 0, vec![1; 254]),
+                    )))
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        } => {}
+    }
+
+    assert_eq!(drain(&mut to_mqtt).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_are_paced_and_duplicate_reads_merged() {
+    common_setup();
+
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(connect_config(), channels.clone());
+    let requests = Default::default();
+
+    tokio::select! {
+        biased; // poll in order, so things are subscribed before they are needed
+        _ = fake_inverter(&channels, 1000, &requests) => {}
+        r = coordinator.start() => panic!("coordinator exited: {:?}", r),
+        _ = async {
+            for _ in 0..100 {
+                for n in 1..=3 {
+                    let topic = format!("cmd/all/read/inputs/{}", n);
+                    channels.from_mqtt.send(command(&topic, "")).unwrap();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        } => {}
+    }
+
+    let requests = requests.borrow();
+    let registers: Vec<_> = requests.iter().map(|r| r.1.register).collect();
+    assert_eq!(registers, vec![0, 40, 80]);
+    for pair in requests.windows(2) {
+        // fake inverter takes 100ms to reply, then there's a 250ms gap
+        assert!(pair[1].0 - pair[0].0 >= std::time::Duration::from_millis(350));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_commands_fail_without_being_sent() {
+    common_setup();
+
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(connect_config(), channels.clone());
+    let mut to_mqtt = channels.to_mqtt.subscribe();
+    let inverter = Factory::inverter();
+    let requests = Default::default();
+
+    tokio::select! {
+        biased; // poll in order, so things are subscribed before they are needed
+        _ = fake_inverter(&channels, 1000, &requests) => {}
+        r = coordinator.start() => panic!("coordinator exited: {:?}", r),
+        _ = async {
+            // keep the inverter busy. first command waits for this, the second is stuck behind it
+            let session = lxp::session::Session::new(&channels, &inverter).await;
+            channels.from_mqtt.send(command("cmd/all/read/inputs/1", "")).unwrap();
+            channels.from_mqtt.send(command("cmd/all/set/charge_rate_pct", "50")).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+            drop(session);
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        } => {}
+    }
+
+    assert_eq!(requests.borrow().len(), 1);
+    let failed: Vec<_> = drain(&mut to_mqtt)
+        .into_iter()
+        .filter(|m| m.payload == "FAIL")
+        .map(|m| m.topic)
+        .collect();
+    assert_eq!(failed, vec!["result/2222222222/set/charge_rate_pct"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_inverter_does_not_delay_others() {
+    common_setup();
+
+    let offline = config::Inverter {
+        host: "offline".to_owned(),
+        datalog: Serial::from_str("3333333333").unwrap(),
+        ..Factory::inverter()
+    };
+    let config = connect_config();
+    config.set_inverters(vec![offline, Factory::inverter()]);
+
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(config, channels.clone());
+    let mut to_mqtt = channels.to_mqtt.subscribe();
+    let requests = Default::default();
+
+    tokio::select! {
+        biased; // poll in order, so things are subscribed before they are needed
+        _ = fake_inverter(&channels, 1000, &requests) => {}
+        r = coordinator.start() => panic!("coordinator exited: {:?}", r),
+        _ = async {
+            for register in 1..=4 {
+                let topic = format!("cmd/3333333333/read/hold/{}", register);
+                channels.from_mqtt.send(command(&topic, "")).unwrap();
+            }
+            // one command that is for both of them, and one for just the working one
+            channels.from_mqtt.send(command("cmd/all/set/discharge_rate_pct", "40")).unwrap();
+            channels.from_mqtt.send(command("cmd/2222222222/set/charge_rate_pct", "50")).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        } => {}
+    }
+
+    let results: Vec<_> = drain(&mut to_mqtt)
+        .into_iter()
+        .filter(|m| m.topic.starts_with("result/2222222222"))
+        .map(|m| (m.topic, m.payload))
+        .collect();
+    assert_eq!(
+        results,
+        vec![
+            (
+                "result/2222222222/set/discharge_rate_pct".to_owned(),
+                "OK".to_owned()
+            ),
+            (
+                "result/2222222222/set/charge_rate_pct".to_owned(),
+                "OK".to_owned()
+            ),
+        ]
+    );
+}

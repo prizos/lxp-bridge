@@ -87,6 +87,9 @@ fn enabled_inverters() {
             heartbeats: None,
             publish_holdings_on_connect: None,
             read_timeout: None,
+            reconnect_delay_seconds: None,
+            request_interval_ms: None,
+            hold_cache_seconds: None,
         },
         config::Inverter {
             enabled: true,
@@ -97,6 +100,9 @@ fn enabled_inverters() {
             heartbeats: None,
             publish_holdings_on_connect: None,
             read_timeout: None,
+            reconnect_delay_seconds: None,
+            request_interval_ms: None,
+            hold_cache_seconds: None,
         },
     ]);
 
@@ -117,6 +123,9 @@ fn inverters_for_message() {
             heartbeats: None,
             publish_holdings_on_connect: None,
             read_timeout: None,
+            reconnect_delay_seconds: None,
+            request_interval_ms: None,
+            hold_cache_seconds: None,
         },
         config::Inverter {
             enabled: false,
@@ -127,6 +136,9 @@ fn inverters_for_message() {
             heartbeats: None,
             publish_holdings_on_connect: None,
             read_timeout: None,
+            reconnect_delay_seconds: None,
+            request_interval_ms: None,
+            hold_cache_seconds: None,
         },
     ]);
 
@@ -174,4 +186,53 @@ fn enabled_databases() {
     ]);
 
     assert_eq!(config.enabled_databases().len(), 1);
+}
+
+#[test]
+fn inverter_request_defaults() {
+    let inverter = Factory::inverter();
+    assert_eq!(
+        inverter.request_interval(),
+        std::time::Duration::from_millis(250)
+    );
+    assert_eq!(inverter.hold_cache(), std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn inverters_to_connect() {
+    let at = |enabled, host: &str, port| config::Inverter {
+        enabled,
+        host: host.to_owned(),
+        port,
+        ..Factory::inverter()
+    };
+
+    let config = Factory::example_config_wrapped();
+    config.set_inverters(vec![
+        at(false, "a", 8000),
+        at(true, "a", 8000),
+        at(true, "a", 8000), // duplicate
+        at(true, "a", 8001),
+        at(true, "b", 8000),
+    ]);
+
+    let r: Vec<_> = config
+        .inverters_to_connect()
+        .iter()
+        .map(|i| (i.host().to_owned(), i.port()))
+        .collect();
+
+    assert_eq!(
+        r,
+        vec![
+            ("a".to_owned(), 8000),
+            ("a".to_owned(), 8001),
+            ("b".to_owned(), 8000)
+        ]
+    );
+
+    // each is found by port as well as host, and disabled ones are never used
+    assert_eq!(config.enabled_inverter_at("a", 8001).unwrap().port(), 8001);
+    assert!(config.enabled_inverter_at("a", 8000).unwrap().enabled());
+    assert!(config.enabled_inverter_at("b", 8001).is_none());
 }
