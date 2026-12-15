@@ -7,14 +7,26 @@ use lxp::{
     session::Session,
 };
 
+// Without knowing the timezone, only correct differences this small: anything bigger is more
+// likely to be the inverter being right and us not knowing its timezone (eg a container left on
+// UTC) than its clock having drifted.
+pub const MAX_CHANGE_WITHOUT_TIMEZONE: i64 = 15 * 60;
+
 pub struct TimeSync {
     channels: Channels,
     inverter: config::Inverter,
+    timezone_known: bool,
 }
 
 impl TimeSync {
-    pub fn new(channels: Channels, inverter: config::Inverter) -> Self {
-        Self { channels, inverter }
+    // timezone_known says whether local time here is known to be what the inverter should show;
+    // see Utils::timezone_known
+    pub fn new(channels: Channels, inverter: config::Inverter, timezone_known: bool) -> Self {
+        Self {
+            channels,
+            inverter,
+            timezone_known,
+        }
     }
 
     pub async fn run(&self) -> Result<()> {
@@ -54,15 +66,37 @@ impl TimeSync {
 
             let needs_update = match dt {
                 Some(dt) => {
+                    let difference = dt - now;
                     debug!(
                         "inverter {} time difference is {}",
                         self.inverter.datalog(),
-                        dt - now
+                        difference
                     );
 
-                    dt - now > limit || now - dt > limit
+                    let needs_update = difference > limit || -difference > limit;
+
+                    if needs_update
+                        && !self.timezone_known
+                        && difference.num_seconds().abs() > MAX_CHANGE_WITHOUT_TIMEZONE
+                    {
+                        bail!(
+                            "inverter {} clock is {}s away from local time here, which may only mean the timezone here is wrong, so it has not been changed. Set the TZ environment variable to the inverter's timezone (eg TZ=Europe/London) to allow it",
+                            self.inverter.datalog(),
+                            difference.num_seconds()
+                        );
+                    }
+
+                    needs_update
                 }
                 None => {
+                    if !self.timezone_known {
+                        bail!(
+                            "inverter {} has an invalid time {:?}, but it has not been changed as the timezone is unknown. Set the TZ environment variable to the inverter's timezone (eg TZ=Europe/London) to allow it",
+                            self.inverter.datalog(),
+                            td.values
+                        );
+                    }
+
                     warn!(
                         "inverter {} has an invalid time: {:?}",
                         self.inverter.datalog(),
@@ -74,6 +108,11 @@ impl TimeSync {
             };
 
             if needs_update {
+                info!(
+                    "setting inverter {} time to {}",
+                    self.inverter.datalog(),
+                    now.naive_utc()
+                );
                 let packet = self.set_time_packet(now);
 
                 if let Packet::TranslatedData(_) = session.request(&packet).await? {

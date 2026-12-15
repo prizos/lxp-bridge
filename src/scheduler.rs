@@ -54,14 +54,25 @@ impl Scheduler {
     async fn timesync(&self) {
         info!("timesync starting");
 
+        let timezone_known = Utils::timezone_known();
+        if !timezone_known {
+            warn!(
+                "TZ is not set, so assuming inverters are on {} and only correcting small differences",
+                Local::now().offset()
+            );
+        }
+
         for inverter in self.config.enabled_inverters() {
             let datalog = inverter.datalog();
 
             // the inverter being unavailable isn't fatal, we'll try again next time
-            if let Err(e) =
-                coordinator::commands::timesync::TimeSync::new(self.channels.clone(), inverter)
-                    .run()
-                    .await
+            if let Err(e) = coordinator::commands::timesync::TimeSync::new(
+                self.channels.clone(),
+                inverter,
+                timezone_known,
+            )
+            .run()
+            .await
             {
                 error!("timesync for inverter {} failed: {}", datalog, e);
             }

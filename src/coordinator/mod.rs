@@ -83,6 +83,17 @@ impl Coordinator {
     }
 
     fn queue_command(&self, queues: &CommandQueues, message: mqtt::Message) -> Result<()> {
+        // A retained command is one somebody published at some point in the past, not a request
+        // now. The broker sends it again every time we (re)connect, so acting on it would repeat
+        // an old change, possibly long after it was wanted.
+        if message.retain {
+            warn!(
+                "ignoring retained command, publish commands without the retain flag: {:?}",
+                message
+            );
+            return Ok(());
+        }
+
         let mut datalogs: Vec<Serial> = Vec::new();
         for inverter in self.config.inverters_for_message(&message)? {
             if !datalogs.contains(&inverter.datalog()) {
@@ -91,7 +102,7 @@ impl Coordinator {
         }
 
         if matches!(message.split_cmd_topic()?.1[..], ["reset_fault"]) {
-            self.reset_faults(&message, datalogs);
+            self.reset_faults(datalogs);
             return Ok(());
         }
 
@@ -107,13 +118,7 @@ impl Coordinator {
     }
 
     // Not queued like other commands, as those have to wait for the inverter.
-    fn reset_faults(&self, message: &mqtt::Message, datalogs: Vec<Serial>) {
-        // we'd get a retained message every time we connect to MQTT, without a human being involved
-        if message.retain {
-            warn!("ignoring retained message: {:?}", message);
-            return;
-        }
-
+    fn reset_faults(&self, datalogs: Vec<Serial>) {
         for datalog in datalogs {
             // an error only means that nothing is connected or in a fault state
             let _ = self
@@ -140,9 +145,19 @@ impl Coordinator {
             .into_iter()
             .filter(|inverter| inverter.datalog() == datalog)
             .filter_map(|inverter| {
+                let datalog = inverter.datalog();
                 message
                     .to_command(inverter)
-                    .map_err(|err| error!("{:?}", err))
+                    .map_err(|err| {
+                        // say so, rather than leave whoever sent it waiting for a reply
+                        error!("{:?}", err);
+                        if let Ok((_, parts)) = message.split_cmd_topic() {
+                            self.send_result(
+                                format!("result/{}/{}", datalog, parts.join("/")),
+                                false,
+                            );
+                        }
+                    })
                     .ok()
             })
             .collect()

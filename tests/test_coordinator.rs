@@ -85,6 +85,13 @@ async fn handles_read_input_all() {
             .from_inverter
             .send(lxp::inverter::ChannelData::Packet(packet.clone()))?;
 
+        // the parsed status, warning and fault, which are always published
+        for _ in 0..3 {
+            if let mqtt::ChannelData::Message(m) = to_mqtt.recv().await? {
+                assert!(m.topic.ends_with("/parsed"), "{:?}", m);
+            }
+        }
+
         // verify MQTT output. numbers look odd but they're just cos of all the 1's in the input
         assert_eq!(
             to_mqtt.recv().await?,
@@ -322,7 +329,11 @@ async fn survives_unavailable_database() {
         } => {}
     }
 
-    assert_eq!(drain(&mut to_mqtt).len(), 2);
+    let inputs_all: Vec<_> = drain(&mut to_mqtt)
+        .into_iter()
+        .filter(|m| m.topic.ends_with("inputs/all"))
+        .collect();
+    assert_eq!(inputs_all.len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -442,4 +453,94 @@ async fn offline_inverter_does_not_delay_others() {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn retained_commands_are_ignored() {
+    common_setup();
+
+    let config = Factory::example_config_wrapped();
+    let inverter = config.inverters()[0].clone();
+    let channels = Channels::new();
+    let coordinator = Coordinator::new(config, channels.clone());
+
+    let tf = async {
+        let mut to_inverter = channels.to_inverter.subscribe();
+        let mut to_mqtt = channels.to_mqtt.subscribe();
+
+        // the broker replays these every time we connect
+        for (topic, payload) in [
+            ("cmd/all/set/charge_rate_pct", "50"),
+            ("cmd/2222222222/set/ac_charge", "true"),
+            ("cmd/all/set/hold/64", "10"),
+        ] {
+            channels
+                .from_mqtt
+                .send(mqtt::ChannelData::Message(mqtt::Message {
+                    topic: topic.to_owned(),
+                    retain: true,
+                    payload: payload.to_owned(),
+                }))?;
+        }
+
+        // followed by something somebody asked for just now
+        channels
+            .from_mqtt
+            .send(mqtt::ChannelData::Message(mqtt::Message {
+                topic: "cmd/all/read/hold/12".to_owned(),
+                retain: false,
+                payload: "".to_owned(),
+            }))?;
+
+        // the first thing the inverter is asked for is the read
+        assert_eq!(
+            to_inverter.recv().await?,
+            lxp::inverter::ChannelData::Packet(Packet::TranslatedData(
+                lxp::packet::TranslatedData {
+                    datalog: inverter.datalog(),
+                    device_function: lxp::packet::DeviceFunction::ReadHold,
+                    inverter: inverter.serial(),
+                    register: 12,
+                    values: vec![1, 0],
+                }
+            ))
+        );
+
+        channels
+            .from_inverter
+            .send(lxp::inverter::ChannelData::Packet(Packet::TranslatedData(
+                lxp::packet::TranslatedData {
+                    datalog: inverter.datalog(),
+                    device_function: lxp::packet::DeviceFunction::ReadHold,
+                    inverter: inverter.serial(),
+                    register: 12,
+                    values: vec![22, 6],
+                },
+            )))?;
+
+        // and the only result published is for the read
+        assert_eq!(
+            to_mqtt.recv().await?,
+            mqtt::ChannelData::Message(mqtt::Message {
+                topic: "2222222222/hold/12".to_owned(),
+                retain: true,
+                payload: "1558".to_owned()
+            })
+        );
+        assert_eq!(
+            to_mqtt.recv().await?,
+            mqtt::ChannelData::Message(mqtt::Message {
+                topic: "result/2222222222/read/hold/12".to_owned(),
+                retain: false,
+                payload: "OK".to_owned()
+            })
+        );
+        assert_eq!(to_mqtt.try_recv(), Err(TryRecvError::Empty));
+
+        coordinator.stop();
+
+        Ok::<(), anyhow::Error>(())
+    };
+
+    futures::try_join!(coordinator.start(), tf).unwrap();
 }

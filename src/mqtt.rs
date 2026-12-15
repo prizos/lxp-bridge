@@ -81,18 +81,21 @@ impl Message {
 
         let mut r = Vec::new();
 
-        if publish_individual {
+        // the parsed ones are what the HA Status/Fault/Warning sensors show, so always publish them
+        {
             let mut fault_code_registers_seen = false;
             let mut fault_code = 0;
             let mut warning_code_registers_seen = false;
             let mut warning_code = 0;
 
             for (register, value) in td.pairs() {
-                r.push(mqtt::Message {
-                    topic: format!("{}/input/{}", td.datalog, register),
-                    retain: false,
-                    payload: serde_json::to_string(&value)?,
-                });
+                if publish_individual {
+                    r.push(mqtt::Message {
+                        topic: format!("{}/input/{}", td.datalog, register),
+                        retain: false,
+                        payload: serde_json::to_string(&value)?,
+                    });
+                }
 
                 if register == 0 {
                     r.push(mqtt::Message {
@@ -189,29 +192,31 @@ impl Message {
             ["set", "param", register] => {
                 WriteParam(inverter, register.parse()?, self.payload_int()?)
             }
-            ["set", "ac_charge"] => AcCharge(inverter, self.payload_bool()),
+            ["set", "ac_charge"] => AcCharge(inverter, self.payload_bool()?),
             ["set", "ac_charge", num] => {
                 SetAcChargeTime(inverter, num.parse()?, self.payload_start_end_time()?)
             }
             ["set", "ac_first", num] => {
                 SetAcFirstTime(inverter, num.parse()?, self.payload_start_end_time()?)
             }
-            ["set", "charge_priority"] => ChargePriority(inverter, self.payload_bool()),
+            ["set", "charge_priority"] => ChargePriority(inverter, self.payload_bool()?),
             ["set", "charge_priority", num] => {
                 SetChargePriorityTime(inverter, num.parse()?, self.payload_start_end_time()?)
             }
-            ["set", "forced_discharge"] => ForcedDischarge(inverter, self.payload_bool()),
+            ["set", "forced_discharge"] => ForcedDischarge(inverter, self.payload_bool()?),
             ["set", "forced_discharge", num] => {
                 SetForcedDischargeTime(inverter, num.parse()?, self.payload_start_end_time()?)
             }
-            ["set", "charge_rate_pct"] => ChargeRate(inverter, self.payload_int()?),
-            ["set", "discharge_rate_pct"] => DischargeRate(inverter, self.payload_int()?),
-            ["set", "ac_charge_rate_pct"] => AcChargeRate(inverter, self.payload_int()?),
+            ["set", "charge_rate_pct"] => ChargeRate(inverter, self.payload_percent()?),
+            ["set", "discharge_rate_pct"] => DischargeRate(inverter, self.payload_percent()?),
+            ["set", "ac_charge_rate_pct"] => AcChargeRate(inverter, self.payload_percent()?),
 
-            ["set", "ac_charge_soc_limit_pct"] => AcChargeSocLimit(inverter, self.payload_int()?),
+            ["set", "ac_charge_soc_limit_pct"] => {
+                AcChargeSocLimit(inverter, self.payload_percent()?)
+            }
 
             ["set", "discharge_cutoff_soc_limit_pct"] => {
-                DischargeCutoffSocLimit(inverter, self.payload_int()?)
+                DischargeCutoffSocLimit(inverter, self.payload_percent()?)
             }
 
             [..] => bail!("unhandled: {:?}", self),
@@ -261,12 +266,24 @@ impl Message {
         if start.len() != 2 || end.len() != 2 {
             bail!("badly formatted time, use HH:MM")
         }
-        Ok([
+        let r: [u8; 4] = [
             start[0].parse()?,
             start[1].parse()?,
             end[0].parse()?,
             end[1].parse()?,
-        ])
+        ];
+        if r[0] > 23 || r[2] > 23 || r[1] > 59 || r[3] > 59 {
+            bail!("time out of range, use 00:00 to 23:59: {}", self.payload)
+        }
+        Ok(r)
+    }
+
+    fn payload_percent(&self) -> Result<u16> {
+        let pct = self.payload_int()?;
+        if pct > 100 {
+            bail!("payload_percent: {} is more than 100", pct);
+        }
+        Ok(pct)
     }
 
     fn payload_int_or_1(&self) -> Result<u16> {
@@ -275,15 +292,22 @@ impl Message {
 
     fn payload_int(&self) -> Result<u16> {
         self.payload
+            .trim()
             .parse()
             .map_err(|err| anyhow!("payload_int: {}", err))
     }
 
-    fn payload_bool(&self) -> bool {
-        matches!(
-            self.payload.to_ascii_lowercase().as_str(),
-            "1" | "t" | "true" | "on" | "y" | "yes"
-        )
+    // Anything not clearly on or off is an error rather than off: these switch things like AC
+    // charging, so a typo mustn't silently turn one off.
+    fn payload_bool(&self) -> Result<bool> {
+        match self.payload.trim().to_ascii_lowercase().as_str() {
+            "1" | "t" | "true" | "on" | "y" | "yes" => Ok(true),
+            "0" | "f" | "false" | "off" | "n" | "no" => Ok(false),
+            _ => bail!(
+                "payload_bool: {:?} is not one of true/false, on/off, yes/no, 1/0",
+                self.payload
+            ),
+        }
     }
 } // }}}
 
@@ -297,8 +321,10 @@ pub type Sender = broadcast::Sender<ChannelData>;
 
 pub struct Mqtt {
     config: ConfigWrapper,
-    shutdown: bool,
     channels: Channels,
+    // the last connection state of each inverter, by topic, to publish again after reconnecting
+    // to a broker which may have forgotten them; HA availability depends on them
+    states: RefCell<std::collections::HashMap<String, String>>,
 }
 
 impl Mqtt {
@@ -306,7 +332,7 @@ impl Mqtt {
         Self {
             config,
             channels,
-            shutdown: false,
+            states: Default::default(),
         }
     }
 
@@ -318,7 +344,8 @@ impl Mqtt {
             return Ok(());
         }
 
-        let mut options = MqttOptions::new("lxp-bridge", c.mqtt().host(), c.mqtt().port());
+        let client_id = c.mqtt().client_id();
+        let mut options = MqttOptions::new(&client_id, c.mqtt().host(), c.mqtt().port());
 
         let will = LastWill {
             topic: self.lwt_topic(),
@@ -334,28 +361,32 @@ impl Mqtt {
         }
 
         info!(
-            "initializing mqtt at {}:{}",
+            "initializing mqtt at {}:{} as {}",
             c.mqtt().host(),
-            c.mqtt().port()
+            c.mqtt().port(),
+            client_id
         );
 
         let (client, eventloop) = AsyncClient::new(options, 10);
 
         let connected = tokio::sync::Notify::new();
 
-        futures::try_join!(
-            self.setup_on_connect(client.clone(), &connected),
-            self.receiver(eventloop, &connected),
-            self.sender(client)
-        )?;
-
-        Ok(())
+        // sender is the one which is told to shut down; the others would carry on forever
+        let setup_client = client.clone();
+        tokio::select! {
+            r = async {
+                futures::try_join!(
+                    self.setup_on_connect(setup_client, &connected),
+                    self.receiver(eventloop, &connected),
+                )
+            } => r.map(|_| ()),
+            r = self.sender(client) => r,
+        }
     }
 
-    pub fn stop(&mut self) {
-        self.shutdown = true;
-
+    pub fn stop(&self) {
         let _ = self.channels.from_mqtt.send(ChannelData::Shutdown);
+        let _ = self.channels.to_mqtt.send(ChannelData::Shutdown);
     }
 
     // The broker forgets our subscriptions when we disconnect, so this needs doing every time.
@@ -375,6 +406,13 @@ impl Mqtt {
         client
             .publish(self.lwt_topic(), QoS::AtLeastOnce, true, "online")
             .await?;
+
+        let states = self.states.borrow().clone();
+        for (topic, payload) in states {
+            client
+                .publish(topic, QoS::AtLeastOnce, true, payload)
+                .await?;
+        }
 
         client
             .subscribe(
@@ -415,32 +453,26 @@ impl Mqtt {
         connected: &tokio::sync::Notify,
     ) -> Result<()> {
         loop {
-            if self.shutdown {
-                break;
-            }
-
-            if let Ok(event) =
-                tokio::time::timeout(std::time::Duration::from_secs(1), eventloop.poll()).await
-            {
-                match event {
-                    Ok(Event::Incoming(Incoming::Publish(publish))) => {
-                        self.handle_message(publish)?;
-                    }
-                    Ok(Event::Incoming(Incoming::ConnAck(_))) => connected.notify_one(),
-                    Err(e) => {
-                        // should automatically reconnect on next poll()..
-                        error!("{}", e);
-                        info!("reconnecting in 5s");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
-                    _ => {} // keepalives etc
+            // poll() must be left to finish: dropping it part way through (eg with a timeout)
+            // abandons any connection attempt in progress, so a broker which takes a while to
+            // reply would never be connected to
+            match eventloop.poll().await {
+                Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                    self.handle_message(publish)?;
                 }
+                Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                    info!("mqtt connected");
+                    connected.notify_one();
+                }
+                Err(e) => {
+                    // should automatically reconnect on next poll()..
+                    error!("{}", e);
+                    info!("reconnecting in 5s");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                _ => {} // keepalives etc
             }
         }
-
-        info!("receiver loop exiting");
-
-        Ok(())
     }
 
     pub fn handle_message(&self, publish: Publish) -> Result<()> {
@@ -486,6 +518,11 @@ impl Mqtt {
                 Shutdown => break,
                 Message(message) => {
                     let topic = format!("{}/{}", self.config.mqtt().namespace(), message.topic);
+                    if message.retain && message.topic.ends_with("/connection") {
+                        self.states
+                            .borrow_mut()
+                            .insert(topic.clone(), message.payload.clone());
+                    }
                     info!("publishing: {} = {}", topic, message.payload);
                     let _ = client
                         .publish(&topic, QoS::AtLeastOnce, message.retain, message.payload)

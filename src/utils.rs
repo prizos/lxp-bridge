@@ -28,9 +28,24 @@ impl Utils {
         Ok((input, num as f64 / 1000.0))
     }
 
+    pub fn le_i16_div10(input: &[u8]) -> nom::IResult<&[u8], f64> {
+        let (input, num) = nom::number::complete::le_i16(input)?;
+        Ok((input, num as f64 / 10.0))
+    }
+    pub fn le_i16_div100(input: &[u8]) -> nom::IResult<&[u8], f64> {
+        let (input, num) = nom::number::complete::le_i16(input)?;
+        Ok((input, num as f64 / 100.0))
+    }
+
     pub fn le_u32_div10(input: &[u8]) -> nom::IResult<&[u8], f64> {
         let (input, num) = nom::number::complete::le_u32(input)?;
         Ok((input, num as f64 / 10.0))
+    }
+
+    // Only an explicit TZ says what local time should be. Without it a container is on UTC
+    // whatever timezone the inverter is in.
+    pub fn timezone_known() -> bool {
+        std::env::var("TZ").is_ok_and(|tz| !tz.trim().is_empty())
     }
 
     pub fn current_time_for_nom(input: &[u8]) -> nom::IResult<&[u8], UnixTime> {

@@ -33,10 +33,15 @@ impl Serialize for ValueTemplate {
     }
 } // }}}
 
+// Entities list several of these, and are only available while all of them are.
 #[derive(Clone, Debug, Serialize)]
 pub struct Availability {
     topic: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_template: Option<String>,
 }
+
+const AVAILABILITY_MODE: &str = "all";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Device {
@@ -82,7 +87,8 @@ pub struct Entity<'a> {
     icon: Option<&'a str>,
 
     device: Device,
-    availability: Availability,
+    availability: Vec<Availability>,
+    availability_mode: &'static str,
 }
 
 // https://www.home-assistant.io/integrations/switch.mqtt/
@@ -94,7 +100,8 @@ pub struct Switch {
     value_template: String,
     unique_id: String,
     device: Device,
-    availability: Availability,
+    availability: Vec<Availability>,
+    availability_mode: &'static str,
 }
 
 // https://www.home-assistant.io/integrations/number.mqtt/
@@ -106,11 +113,26 @@ pub struct Number {
     value_template: String,
     unique_id: String,
     device: Device,
-    availability: Availability,
+    availability: Vec<Availability>,
+    availability_mode: &'static str,
     min: f64,
     max: f64,
     step: f64,
     unit_of_measurement: String,
+}
+
+// https://www.home-assistant.io/integrations/button.mqtt/
+#[derive(Debug, Serialize)]
+pub struct Button {
+    name: String,
+    command_topic: String,
+    payload_press: String,
+    retain: bool,
+    entity_category: String,
+    unique_id: String,
+    device: Device,
+    availability: Vec<Availability>,
+    availability_mode: &'static str,
 }
 
 // https://www.home-assistant.io/integrations/text.mqtt/
@@ -123,7 +145,8 @@ pub struct Text {
     value_template: String,
     unique_id: String,
     device: Device,
-    availability: Availability,
+    availability: Vec<Availability>,
+    availability_mode: &'static str,
     pattern: String,
 }
 
@@ -155,6 +178,7 @@ impl Config {
             ),
             device: self.device(),
             availability: self.availability(),
+            availability_mode: AVAILABILITY_MODE,
         };
 
         let voltage = Entity {
@@ -203,6 +227,21 @@ impl Config {
         // if we have multiple things sharing keys, consider whether to make a new variable to
         // inherit from.
         let sensors = [
+            // shows why everything else is unavailable, so it is itself available while we are
+            Entity {
+                key: "connection",
+                name: "Connection",
+                entity_category: Some("diagnostic"),
+                state_topic: &format!(
+                    "{}/{}/connection",
+                    self.mqtt_config.namespace(),
+                    self.inverter.datalog()
+                ),
+                value_template: ValueTemplate::None,
+                icon: Some("mdi:lan-connect"),
+                availability: vec![self.bridge_availability()],
+                ..base.clone()
+            },
             Entity {
                 key: "status",
                 name: "Status",
@@ -382,7 +421,7 @@ impl Config {
             },
             Entity {
                 key: "e_pv_day",
-                name: "PV Generation (Today))",
+                name: "PV Generation (Today)",
                 ..energy.clone()
             },
             Entity {
@@ -590,6 +629,7 @@ impl Config {
             self.time_range("forced_discharge/3", "Forced Discharge Timeslot 3")?,
         ];
 
+        r.push(self.reset_fault_button()?);
         r.append(&mut self.sensors());
 
         Ok(r)
@@ -625,6 +665,7 @@ impl Config {
             name: label.to_string(),
             device: self.device(),
             availability: self.availability(),
+            availability_mode: AVAILABILITY_MODE,
         };
 
         Ok(mqtt::Message {
@@ -653,6 +694,7 @@ impl Config {
             unique_id: format!("lxp_{}_number_{:?}", self.inverter.datalog(), register),
             device: self.device(),
             availability: self.availability(),
+            availability_mode: AVAILABILITY_MODE,
             min: 0.0,
             max: 100.0,
             step: 1.0,
@@ -687,6 +729,7 @@ impl Config {
             unique_id: format!("lxp_{}_text_{}", self.inverter.datalog(), name),
             device: self.device(),
             availability: self.availability(),
+            availability_mode: AVAILABILITY_MODE,
             pattern: r"([01]?[0-9]|2[0-3]):[0-5][0-9]-([01]?[0-9]|2[0-3]):[0-5][0-9]".to_string(),
         };
 
@@ -709,9 +752,55 @@ impl Config {
         }
     }
 
-    fn availability(&self) -> Availability {
+    // lxp-bridge is running and connected to MQTT
+    fn bridge_availability(&self) -> Availability {
         Availability {
             topic: format!("{}/LWT", self.mqtt_config.namespace()),
+            value_template: None,
         }
+    }
+
+    // ..and is talking to this inverter, so that HA doesn't show old values as current while it
+    // isn't (for example, after a connection fault)
+    fn availability(&self) -> Vec<Availability> {
+        vec![
+            self.bridge_availability(),
+            Availability {
+                topic: format!(
+                    "{}/{}/connection",
+                    self.mqtt_config.namespace(),
+                    self.inverter.datalog()
+                ),
+                value_template: Some(
+                    "{{ 'online' if value == 'connected' else 'offline' }}".to_owned(),
+                ),
+            },
+        ]
+    }
+
+    // a human saying to try again after a connection fault
+    fn reset_fault_button(&self) -> Result<mqtt::Message> {
+        let config = Button {
+            name: "Reset Connection Fault".to_owned(),
+            command_topic: format!(
+                "{}/cmd/{}/reset_fault",
+                self.mqtt_config.namespace(),
+                self.inverter.datalog()
+            ),
+            payload_press: "1".to_owned(),
+            retain: false,
+            entity_category: "config".to_owned(),
+            unique_id: self.unique_id("reset_fault"),
+            device: self.device(),
+            // must work while the inverter isn't
+            availability: vec![self.bridge_availability()],
+            availability_mode: AVAILABILITY_MODE,
+        };
+
+        Ok(mqtt::Message {
+            topic: self.ha_discovery_topic("button", "reset_fault"),
+            retain: true,
+            payload: serde_json::to_string(&config)?,
+        })
     }
 }

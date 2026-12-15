@@ -61,7 +61,7 @@ async fn sqlite_insertion() {
                 assert_u16_eq(row.get("p_discharge"), ria.p_discharge);
                 assert_f64_eq(row.get("e_to_user_day"), ria.e_to_user_day);
                 assert_f64_eq(row.get("e_pv_all"), ria.e_pv_all);
-                assert_u16_eq(row.get("t_rad_2"), ria.t_rad_2);
+                assert_i16_eq(row.get("t_rad_2"), ria.t_rad_2);
                 assert_u16_eq(row.get("bms_event_1"), ria.bms_event_1);
                 assert_u16_eq(row.get("bms_event_2"), ria.bms_event_2);
                 assert_u16_eq(row.get("bms_fw_update_state"), ria.bms_fw_update_state);
@@ -83,4 +83,31 @@ async fn sqlite_insertion() {
     };
 
     futures::try_join!(database.start(), tf).unwrap();
+}
+
+#[tokio::test]
+async fn bad_data_is_told_apart_from_unavailable() {
+    use sqlx::{Connection, Executor};
+
+    let mut conn = sqlx::AnyConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE t (v INTEGER NOT NULL CHECK (v < 10))")
+        .await
+        .unwrap();
+
+    let err: anyhow::Error = conn
+        .execute("INSERT INTO t (v) VALUES (11)")
+        .await
+        .unwrap_err()
+        .into();
+    assert!(Database::is_bad_data(&err), "{:?}", err);
+
+    for err in [
+        sqlx::Error::PoolTimedOut,
+        sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+    ] {
+        assert!(!Database::is_bad_data(&err.into()));
+    }
+    assert!(!Database::is_bad_data(&anyhow!("something else")));
 }

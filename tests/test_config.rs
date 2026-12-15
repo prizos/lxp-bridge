@@ -66,6 +66,19 @@ fn mqtt_defaults() {
 }
 
 #[test]
+fn mqtt_client_id() {
+    // different for each lxp-bridge, so that two on one broker don't disconnect each other
+    let mqtt: config::Mqtt = serde_json::from_value(json!({ "host": "host" })).unwrap();
+    assert!(mqtt.client_id().starts_with("lxp-bridge-"));
+    let other: config::Mqtt = serde_json::from_value(json!({ "host": "host" })).unwrap();
+    assert_ne!(mqtt.client_id(), other.client_id());
+
+    let mqtt: config::Mqtt =
+        serde_json::from_value(json!({ "host": "host", "client_id": "mine" })).unwrap();
+    assert_eq!(mqtt.client_id(), "mine");
+}
+
+#[test]
 fn homeassistant_defaults() {
     let input = json!({});
     let ha: config::HomeAssistant = serde_json::from_value(input).unwrap();

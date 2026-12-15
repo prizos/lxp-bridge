@@ -1,4 +1,5 @@
-FROM --platform=$BUILDPLATFORM rust:1.71.1 as builder
+# See ../Dockerfile for why this is pinned, and on bullseye
+FROM --platform=$BUILDPLATFORM rust:1.96-bullseye as builder
 ARG TARGETPLATFORM
 WORKDIR /usr/src/lxp-bridge
 COPY Cargo.toml .

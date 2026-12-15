@@ -16,9 +16,9 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - uses: actions/cache@v2
+      - uses: actions/cache@v4
         with:
           path: |
             /usr/share/rust
@@ -26,12 +26,12 @@ jobs:
             target
           key: clippy-${{ hashFiles('**/Cargo.lock') }}
 
+      # pinned, as newer versions can't compile sqlx 0.6
       - name: Install Rust
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
-          profile: minimal
-          override: true
+          toolchain: 1.96.0
+          components: clippy
 
       - name: Install required cargo
         run: cargo install clippy-sarif sarif-fmt
@@ -44,7 +44,7 @@ jobs:
         continue-on-error: true
 
       - name: Upload analysis results to GitHub
-        uses: github/codeql-action/upload-sarif@v2
+        uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: rust-clippy-results.sarif
           wait-for-processing: true
@@ -53,9 +53,9 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - uses: actions/cache@v2
+      - uses: actions/cache@v4
         with:
           path: |
             /usr/share/rust
@@ -64,17 +64,12 @@ jobs:
           key: test-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Install Rust
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
-          profile: minimal
-          override: true
+          toolchain: 1.96.0
 
       - name: Run tests
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --features=mocks
+        run: cargo test --features=mocks
 
   build:
     name: Build ${{ matrix.build }}
@@ -104,16 +99,16 @@ jobs:
           machine: arm
           arch: arm
         - build: darwin-amd64
-          os: macos-11
+          os: macos-latest
           target: x86_64-apple-darwin
         - build: darwin-arm64
-          os: macos-11
+          os: macos-latest
           target: aarch64-apple-darwin
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - uses: actions/cache@v2
+      - uses: actions/cache@v4
         with:
           path: |
             /usr/share/rust
@@ -142,25 +137,20 @@ jobs:
           echo OPENSSL_INCLUDE_DIR=~/openssl-1.1.1l/include >>$GITHUB_ENV
 
       - name: Install Rust
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
-          profile: minimal
-          override: true
-          target: ${{ matrix.target }}
+          toolchain: 1.96.0
+          targets: ${{ matrix.target }}
 
       - name: Build release binary
-        uses: actions-rs/cargo@v1
-        with:
-          command: build
-          args: --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Rename release binary
         run: |
           mv target/${{ matrix.target }}/release/lxp-bridge lxp-bridge.${{ matrix.build }}
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: lxp-bridge.${{ matrix.build }}
           path: lxp-bridge.${{ matrix.build }}

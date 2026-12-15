@@ -21,7 +21,7 @@ pub struct Config {
 }
 
 // Inverter {{{
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Inverter {
     #[serde(default = "Config::default_enabled")]
     pub enabled: bool,
@@ -129,6 +129,9 @@ pub struct Mqtt {
     pub homeassistant: HomeAssistant,
 
     pub publish_individual_input: Option<bool>,
+
+    // must be different for everything connected to the broker, or they disconnect each other
+    pub client_id: Option<String>,
 }
 impl Mqtt {
     pub fn enabled(&self) -> bool {
@@ -161,6 +164,20 @@ impl Mqtt {
 
     pub fn publish_individual_input(&self) -> bool {
         self.publish_individual_input == Some(true)
+    }
+
+    // A random one unless configured, so two lxp-bridges on one broker don't keep kicking each
+    // other off. Clean sessions mean nothing is lost by it changing.
+    pub fn client_id(&self) -> String {
+        match &self.client_id {
+            Some(id) if !id.trim().is_empty() => id.clone(),
+            _ => {
+                use std::hash::{BuildHasher, Hasher};
+                let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+                hasher.write_u32(std::process::id());
+                format!("lxp-bridge-{:08x}", hasher.finish() as u32)
+            }
+        }
     }
 } // }}}
 

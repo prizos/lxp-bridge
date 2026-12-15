@@ -41,6 +41,8 @@ mqtt:
   username:
   password:
   namespace: lxp
+  # must be different for everything connected to the broker. random if not set
+  #client_id: lxp-bridge
   homeassistant:
     enabled: true
     prefix: homeassistant
@@ -52,6 +54,9 @@ influx:
   password:
   database: lxp
 
+# timesync uses local time here. set the TZ environment variable to the inverters' timezone (eg
+# TZ=Europe/London): without it, only differences of up to 15 minutes are corrected, as local time
+# might be UTC (as it is in a container) rather than the inverters'.
 scheduler:
   enabled: false
   timesync_cron: "0 0 * * *"

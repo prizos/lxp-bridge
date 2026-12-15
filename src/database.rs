@@ -170,6 +170,11 @@ impl Database {
                 Shutdown => break,
                 ReadInputAll(data) => {
                     while let Err(err) = self.insert(&query, &data).await {
+                        // retrying those would hold up every row after it, forever
+                        if Self::is_bad_data(&err) {
+                            error!("INSERT failed: {:?} - discarding {:?}", err, data);
+                            break;
+                        }
                         error!("INSERT failed: {:?} - retrying in 10s", err);
                         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     }
@@ -178,6 +183,22 @@ impl Database {
         }
 
         Ok(())
+    }
+
+    // Whether the database refused this row because of what's in it, rather than being unavailable.
+    pub fn is_bad_data(err: &anyhow::Error) -> bool {
+        match err.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::Database(e)) => match e.code() {
+                // SQLSTATE classes 22 (data exception, eg out of range) and 23 (constraint)
+                Some(code) if code.len() == 5 => code.starts_with("22") || code.starts_with("23"),
+                // sqlite: SQLITE_TOOBIG, SQLITE_CONSTRAINT, SQLITE_MISMATCH and their extended codes
+                Some(code) => code
+                    .parse::<i32>()
+                    .is_ok_and(|code| matches!(code & 0xff, 18 | 19 | 20)),
+                None => false,
+            },
+            _ => false,
+        }
     }
 
     async fn insert(&self, query: &str, data: &lxp::packet::ReadInputAll) -> Result<()> {

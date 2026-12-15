@@ -160,11 +160,19 @@ async fn for_input() {
 
     assert_eq!(
         mqtt::Message::for_input(packet, false).unwrap(),
-        vec![mqtt::Message {
+        vec![
+            // these are always published, as HA sensors use them
+            mqtt::Message {
+                topic: "2222222222/input/0/parsed".to_owned(),
+                retain: false,
+                payload: "Standby".to_owned()
+            },
+            mqtt::Message {
             topic: "2222222222/inputs/1".to_owned(),
             retain: false,
             payload: "{\"status\":0,\"v_pv_1\":0.0,\"v_pv_2\":0.0,\"v_pv_3\":0.0,\"v_bat\":0.0,\"soc\":0,\"soh\":0,\"internal_fault\":0,\"p_pv\":0,\"p_pv_1\":0,\"p_pv_2\":0,\"p_pv_3\":0,\"p_battery\":0,\"p_charge\":0,\"p_discharge\":0,\"v_ac_r\":0.0,\"v_ac_s\":0.0,\"v_ac_t\":0.0,\"f_ac\":0.0,\"p_inv\":0,\"p_rec\":0,\"pf\":0.0,\"v_eps_r\":0.0,\"v_eps_s\":0.0,\"v_eps_t\":0.0,\"f_eps\":0.0,\"p_eps\":0,\"s_eps\":0,\"p_grid\":0,\"p_to_grid\":0,\"p_to_user\":0,\"e_pv_day\":0.0,\"e_pv_day_1\":0.0,\"e_pv_day_2\":0.0,\"e_pv_day_3\":0.0,\"e_inv_day\":0.0,\"e_rec_day\":0.0,\"e_chg_day\":0.0,\"e_dischg_day\":0.0,\"e_eps_day\":0.0,\"e_to_grid_day\":0.0,\"e_to_user_day\":0.0,\"v_bus_1\":0.0,\"v_bus_2\":0.0,\"time\":1646370367,\"datalog\":\"2222222222\"}".to_owned()
-        }]
+            },
+        ]
     );
 
     let packet = lxp::packet::TranslatedData {
@@ -196,7 +204,7 @@ async fn for_input() {
         ]
     );
 
-    // test u16 handling on a ReadInputs2 structure
+    // test u16 handling on a ReadInputs3 structure; signed fields are -1
     let packet = lxp::packet::TranslatedData {
         datalog: inverter.datalog,
         device_function: lxp::packet::DeviceFunction::ReadInput,
@@ -210,7 +218,7 @@ async fn for_input() {
         vec![mqtt::Message {
             topic: "2222222222/inputs/3".to_owned(),
             retain: false,
-            payload: r#"{"max_chg_curr":655.35,"max_dischg_curr":655.35,"charge_volt_ref":6553.5,"dischg_cut_volt":6553.5,"bat_status_0":65535,"bat_status_1":65535,"bat_status_2":65535,"bat_status_3":65535,"bat_status_4":65535,"bat_status_5":65535,"bat_status_6":65535,"bat_status_7":65535,"bat_status_8":65535,"bat_status_9":65535,"bat_status_inv":65535,"bat_count":65535,"bat_capacity":65535,"bat_current":655.35,"bms_event_1":65535,"bms_event_2":65535,"max_cell_voltage":65.535,"min_cell_voltage":65.535,"max_cell_temp":6553.5,"min_cell_temp":6553.5,"bms_fw_update_state":65535,"cycle_count":65535,"vbat_inv":6553.5,"time":1646370367,"datalog":"2222222222"}"#.to_owned()
+            payload: r#"{"max_chg_curr":655.35,"max_dischg_curr":655.35,"charge_volt_ref":6553.5,"dischg_cut_volt":6553.5,"bat_status_0":65535,"bat_status_1":65535,"bat_status_2":65535,"bat_status_3":65535,"bat_status_4":65535,"bat_status_5":65535,"bat_status_6":65535,"bat_status_7":65535,"bat_status_8":65535,"bat_status_9":65535,"bat_status_inv":65535,"bat_count":65535,"bat_capacity":65535,"bat_current":-0.01,"bms_event_1":65535,"bms_event_2":65535,"max_cell_voltage":65.535,"min_cell_voltage":65.535,"max_cell_temp":-0.1,"min_cell_temp":-0.1,"bms_fw_update_state":65535,"cycle_count":65535,"vbat_inv":6553.5,"time":1646370367,"datalog":"2222222222"}"#.to_owned()
         },]
     );
 }
@@ -362,4 +370,101 @@ async fn for_input_ignore_127_254() {
     };
 
     assert_eq!(mqtt::Message::for_input(packet, false).unwrap(), vec![]);
+}
+
+fn command(topic: &str, payload: &str) -> Result<Command> {
+    mqtt::Message {
+        topic: topic.to_owned(),
+        retain: false,
+        payload: payload.to_owned(),
+    }
+    .to_command(Factory::inverter())
+}
+
+#[test]
+fn bool_payloads() {
+    let inverter = Factory::inverter();
+
+    for payload in ["1", "t", "true", "ON", "y", "Yes", " on\n"] {
+        assert_eq!(
+            command("cmd/all/set/ac_charge", payload).unwrap(),
+            Command::AcCharge(inverter.clone(), true),
+            "{:?}",
+            payload
+        );
+    }
+    for payload in ["0", "f", "false", "OFF", "n", "No"] {
+        assert_eq!(
+            command("cmd/all/set/ac_charge", payload).unwrap(),
+            Command::AcCharge(inverter.clone(), false),
+            "{:?}",
+            payload
+        );
+    }
+
+    // these used to turn it off
+    for payload in ["", "enable", "enabled", "2", "{\"value\": true}"] {
+        for topic in [
+            "cmd/all/set/ac_charge",
+            "cmd/all/set/charge_priority",
+            "cmd/all/set/forced_discharge",
+        ] {
+            assert!(command(topic, payload).is_err(), "{} {:?}", topic, payload);
+        }
+    }
+}
+
+#[test]
+fn percent_payloads() {
+    let inverter = Factory::inverter();
+
+    for topic in [
+        "cmd/all/set/charge_rate_pct",
+        "cmd/all/set/discharge_rate_pct",
+        "cmd/all/set/ac_charge_rate_pct",
+        "cmd/all/set/ac_charge_soc_limit_pct",
+        "cmd/all/set/discharge_cutoff_soc_limit_pct",
+    ] {
+        assert!(command(topic, "0").is_ok(), "{}", topic);
+        assert!(command(topic, "100").is_ok(), "{}", topic);
+        for payload in ["101", "999", "-1", "", "50.5"] {
+            assert!(command(topic, payload).is_err(), "{} {:?}", topic, payload);
+        }
+    }
+
+    assert_eq!(
+        command("cmd/all/set/charge_rate_pct", "77").unwrap(),
+        Command::ChargeRate(inverter, 77)
+    );
+}
+
+#[test]
+fn time_payloads() {
+    let inverter = Factory::inverter();
+
+    assert_eq!(
+        command(
+            "cmd/all/set/ac_charge/1",
+            r#"{"start":"00:00","end":"23:59"}"#
+        )
+        .unwrap(),
+        Command::SetAcChargeTime(inverter, 1, [0, 0, 23, 59])
+    );
+
+    for payload in [
+        r#"{"start":"99:99","end":"01:00"}"#,
+        r#"{"start":"24:00","end":"01:00"}"#,
+        r#"{"start":"00:00","end":"200:75"}"#,
+        r#"{"start":"00:60","end":"01:00"}"#,
+        r#"{"start":"0000","end":"01:00"}"#,
+    ] {
+        for topic in [
+            "cmd/all/set/ac_charge/1",
+            "cmd/all/set/ac_first/1",
+            "cmd/all/set/charge_priority/1",
+            "cmd/all/set/forced_discharge/1",
+        ] {
+            assert!(command(topic, payload).is_err(), "{} {}", topic, payload);
+        }
+    }
 }

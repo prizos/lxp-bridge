@@ -1,9 +1,11 @@
 use crate::prelude::*;
 
 use chrono::TimeZone;
-use rinfluxdb::line_protocol::{r#async::Client, LineBuilder};
+use rinfluxdb::line_protocol::{r#async::Client, ClientError, LineBuilder};
 
 static INPUTS_MEASUREMENT: &str = "inputs";
+
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Eq, PartialEq, Clone, Debug)]
 pub enum ChannelData {
@@ -93,8 +95,25 @@ impl Influx {
 
                     let lines = vec![line.build()];
 
-                    while let Err(err) = client.send(&self.database(), &lines).await {
-                        error!("push failed: {:?} - retrying in 10s", err);
+                    loop {
+                        // a server that accepts the connection but never answers would otherwise
+                        // stop us sending anything else, without saying so
+                        let err = match tokio::time::timeout(
+                            SEND_TIMEOUT,
+                            client.send(&self.database(), &lines),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => break,
+                            Ok(Err(ClientError::FieldTypeConflict)) => {
+                                // retrying would hold up everything after it, forever
+                                error!("push failed: field type conflict - discarding {:?}", lines);
+                                break;
+                            }
+                            Ok(Err(err)) => anyhow!("{:?}", err),
+                            Err(_) => anyhow!("no reply within {}s", SEND_TIMEOUT.as_secs()),
+                        };
+                        error!("push failed: {} - retrying in 10s", err);
                         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     }
                 }

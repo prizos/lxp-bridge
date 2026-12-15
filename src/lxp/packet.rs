@@ -32,7 +32,8 @@ pub struct ReadInputAll {
     pub internal_fault: u16,
 
     #[nom(Ignore)]
-    pub p_pv: u16,
+    pub p_pv: u32, // sum of up to three u16s
+
     pub p_pv_1: u16,
     pub p_pv_2: u16,
     pub p_pv_3: u16,
@@ -128,10 +129,11 @@ pub struct ReadInputAll {
     pub fault_code: u32,
     pub warning_code: u32,
 
-    pub t_inner: u16,
-    pub t_rad_1: u16,
-    pub t_rad_2: u16,
-    pub t_bat: u16,
+    // signed, as these can be below 0°C
+    pub t_inner: i16,
+    pub t_rad_1: i16,
+    pub t_rad_2: i16,
+    pub t_bat: i16,
     #[nom(SkipBefore(2))] // reserved - radiator 3?
     pub runtime: u32,
     // 18 bytes of auto_test stuff here I'm not doing yet
@@ -161,7 +163,8 @@ pub struct ReadInputAll {
     pub bat_count: u16,
     pub bat_capacity: u16,
 
-    #[nom(Parse = "Utils::le_u16_div100")]
+    // signed: negative while discharging
+    #[nom(Parse = "Utils::le_i16_div100")]
     pub bat_current: f64,
 
     pub bms_event_1: u16, // FaultCode_BMS
@@ -172,9 +175,9 @@ pub struct ReadInputAll {
     pub max_cell_voltage: f64,
     #[nom(Parse = "Utils::le_u16_div1000")]
     pub min_cell_voltage: f64,
-    #[nom(Parse = "Utils::le_u16_div10")]
+    #[nom(Parse = "Utils::le_i16_div10")]
     pub max_cell_temp: f64,
-    #[nom(Parse = "Utils::le_u16_div10")]
+    #[nom(Parse = "Utils::le_i16_div10")]
     pub min_cell_temp: f64,
 
     pub bms_fw_update_state: u16,
@@ -213,7 +216,8 @@ pub struct ReadInput1 {
     pub internal_fault: u16,
 
     #[nom(Ignore)]
-    pub p_pv: u16,
+    pub p_pv: u32, // sum of up to three u16s
+
     pub p_pv_1: u16,
     pub p_pv_2: u16,
     pub p_pv_3: u16,
@@ -319,10 +323,11 @@ pub struct ReadInput2 {
     pub fault_code: u32,
     pub warning_code: u32,
 
-    pub t_inner: u16,
-    pub t_rad_1: u16,
-    pub t_rad_2: u16,
-    pub t_bat: u16,
+    // signed, as these can be below 0°C
+    pub t_inner: i16,
+    pub t_rad_1: i16,
+    pub t_rad_2: i16,
+    pub t_bat: i16,
 
     #[nom(SkipBefore(2))] // reserved
     pub runtime: u32,
@@ -363,7 +368,8 @@ pub struct ReadInput3 {
     pub bat_count: u16,
     pub bat_capacity: u16,
 
-    #[nom(Parse = "Utils::le_u16_div100")]
+    // signed: negative while discharging
+    #[nom(Parse = "Utils::le_i16_div100")]
     pub bat_current: f64,
 
     pub bms_event_1: u16,
@@ -374,9 +380,9 @@ pub struct ReadInput3 {
     pub max_cell_voltage: f64,
     #[nom(Parse = "Utils::le_u16_div1000")]
     pub min_cell_voltage: f64,
-    #[nom(Parse = "Utils::le_u16_div10")]
+    #[nom(Parse = "Utils::le_i16_div10")]
     pub max_cell_temp: f64,
-    #[nom(Parse = "Utils::le_u16_div10")]
+    #[nom(Parse = "Utils::le_i16_div10")]
     pub min_cell_temp: f64,
 
     pub bms_fw_update_state: u16,
@@ -820,7 +826,7 @@ impl TranslatedData {
     fn read_input_all(&self) -> Result<ReadInputAll> {
         match ReadInputAll::parse(&self.values) {
             Ok((_, mut r)) => {
-                r.p_pv = r.p_pv_1 + r.p_pv_2 + r.p_pv_3;
+                r.p_pv = r.p_pv_1 as u32 + r.p_pv_2 as u32 + r.p_pv_3 as u32;
                 r.p_grid = r.p_to_user as i32 - r.p_to_grid as i32;
                 r.p_battery = r.p_charge as i32 - r.p_discharge as i32;
                 r.e_pv_day = Utils::round(r.e_pv_day_1 + r.e_pv_day_2 + r.e_pv_day_3, 1);
@@ -835,7 +841,7 @@ impl TranslatedData {
     fn read_input1(&self) -> Result<ReadInput1> {
         match ReadInput1::parse(&self.values) {
             Ok((_, mut r)) => {
-                r.p_pv = r.p_pv_1 + r.p_pv_2 + r.p_pv_3;
+                r.p_pv = r.p_pv_1 as u32 + r.p_pv_2 as u32 + r.p_pv_3 as u32;
                 r.p_grid = r.p_to_user as i32 - r.p_to_grid as i32;
                 r.p_battery = r.p_charge as i32 - r.p_discharge as i32;
                 r.e_pv_day = Utils::round(r.e_pv_day_1 + r.e_pv_day_2 + r.e_pv_day_3, 1);

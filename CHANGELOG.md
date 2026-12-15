@@ -21,6 +21,27 @@
 * Fix commands being ignored after the MQTT broker restarts
 * Fix inverters with the same host but different ports all using the first one's config
 * Fix decoding of packets of 256-273 bytes
+* **BREAKING CHANGE**: Retained MQTT commands are ignored. They were run again every time
+  lxp-bridge (re)connected to the broker, repeating old changes. Publish commands without retain
+* **BREAKING CHANGE**: timesync only changes the inverter's clock by up to 15 minutes unless the `TZ`
+  environment variable is set to the inverter's timezone. Containers default to UTC, so it used to
+  set inverters in other timezones to the wrong time. The HA add-on sets `TZ` itself
+* Commands with invalid values now fail instead of being sent: booleans other than
+  true/false, on/off, yes/no, 1/0 (anything else used to mean off), percentages over 100, and
+  times outside 00:00-23:59. Commands that can't be parsed now publish `FAIL` to their result topic
+* HA entities are unavailable while the inverter isn't connected, instead of showing old values.
+  Adds a Connection sensor and a Reset Connection Fault button
+* The HA Status, Fault Code and Warning Code sensors now work without `publish_individual_input`
+* Decode temperatures, battery current and cell temperatures as signed, so below 0°C isn't 6553x
+* Fix `p_pv` overflowing when the strings add up to over 65535W
+* Store fault and warning codes using bit 31 (eg E031) in Postgres and MySQL; such rows used to stop
+  all later rows being stored. Rows a database rejects for their contents are now discarded
+* Time out InfluxDB writes after 30 seconds, so a server that never replies can't stop them for good
+* Fix never connecting to an MQTT broker that takes over a second to accept the connection
+* Use a random MQTT client id unless `mqtt.client_id` is set, so two lxp-bridges on one broker don't
+  keep disconnecting each other
+* Docker images are built with a pinned Rust version, as the latest can't compile sqlx 0.6, and are
+  published to ghcr.io/prizos/lxp-bridge
 
 
 # 0.13.0 - 27th October 2023

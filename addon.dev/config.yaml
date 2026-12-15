@@ -6,7 +6,7 @@ arch:
 - armv7
 - aarch64
 - amd64
-url: "https://github.com/celsworth/lxp-bridge"
+url: "https://github.com/prizos/lxp-bridge"
 init: false
 startup: application
 stage: experimental
@@ -63,6 +63,7 @@ schema:
     username: str
     password: password
     namespace: str
+    client_id: str?
   influx:
     enabled: bool
     url: url

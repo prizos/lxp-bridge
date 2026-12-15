@@ -7,6 +7,8 @@ User=root
 Restart=always
 RestartSec=5
 Environment="RUST_LOG=info"
+# the inverters' timezone, so that timesync can correct the clock across DST changes
+#Environment="TZ=Europe/London"
 ExecStart=/usr/local/bin/lxp-bridge -c /etc/lxp-bridge/config.yaml
 
 [Install]

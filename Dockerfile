@@ -1,11 +1,12 @@
-# https://hub.docker.com/repository/docker/celsworth/lxp-bridge
+# Building:
+# docker build -t lxp-bridge .
 #
-# Building/publishing:
-# docker build -t celsworth/lxp-bridge .
-# docker push celsworth/lxp-bridge:latest
+# Published images are built by .github/workflows from ci/Dockerfile.
 #
+# The Rust version is pinned: newer ones can't compile sqlx 0.6, and the build must be on the same
+# Debian release as the image it is copied into, for glibc and libssl.
 
-FROM rust:latest as builder
+FROM rust:1.96-bullseye as builder
 WORKDIR /usr/src/lxp-bridge
 COPY Cargo.toml .
 COPY Cargo.lock .
